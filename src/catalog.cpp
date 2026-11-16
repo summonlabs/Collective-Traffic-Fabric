@@ -133,9 +133,11 @@ RegistrationOutcome CollectiveCatalog::register_definition(const CollectiveDefin
     record.generation_ancestry_depth = 1;
     CollectiveGeneration generation = definition.generation;
     if (generation.is_none()) {
-      IdentityMinter minter(static_cast<std::uint64_t>(mutation_sequence_.value()) ^ 0xC0FFEEull);
-      generation = minter.next();
-      if (generation.is_none()) generation = Identity(1, 1);
+      // A generation names exactly one definition.  It is minted, never derived
+      // from the mutation counter: a derived value repeats in every coordinator
+      // that reaches the same count, so a request bound to a definition this
+      // coordinator never held would be current here.
+      generation = mint_identity();
     }
     record.definition.generation = generation;
     outcome.result = RegistrationResult::kRegistered;
@@ -167,9 +169,8 @@ RegistrationOutcome CollectiveCatalog::register_definition(const CollectiveDefin
   // Every membership or semantics change mints a new generation, which
   // immediately stales every decision bound to the previous one.
   CollectiveDefinition updated = definition;
-  IdentityMinter minter(static_cast<std::uint64_t>(mutation_sequence_.value() + 1) ^ 0xBEEFULL);
-  CollectiveGeneration generation = minter.next();
-  if (generation.is_none()) generation = Identity(1, 1);
+  CollectiveGeneration generation = mint_identity();
+  while (generation == record.definition.generation) generation = mint_identity();
   updated.generation = generation;
   ++mutation_sequence_;
   updated.registration_sequence = mutation_sequence_;

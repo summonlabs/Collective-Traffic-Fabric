@@ -14,6 +14,14 @@
 #include <vector>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
@@ -495,15 +503,18 @@ Status write_all(const std::string& path, const std::vector<std::uint8_t>& bytes
     return Status(ErrorCode::kPersistenceWriteFailed, "close failed while persisting the snapshot");
   }
 
-  // Atomic replacement.  On Windows a plain rename fails when the destination
-  // exists, so the destination is removed first and a failure to complete the
-  // rename is reported rather than ignored (the previous file is already gone
-  // only in the narrow window between the two calls, which is why the caller
-  // must treat a rename failure as a hard error).
+  // Atomic replacement: the destination becomes the new file in one step, or it
+  // is left exactly as it was.  On Windows a plain rename fails when the
+  // destination exists.  Removing the destination first would open a window in
+  // which no snapshot exists at all - a crash in it, or a rename refused because
+  // another process still has the old file open, loses the durable state - so
+  // the replacement is done by the one call that does both.
 #if defined(_WIN32)
-  std::remove(path.c_str());
-#endif
+  if (::MoveFileExA(temporary.c_str(), path.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+#else
   if (std::rename(temporary.c_str(), path.c_str()) != 0) {
+#endif
     std::remove(temporary.c_str());
     rename_failed = true;
     return Status(ErrorCode::kPersistenceRenameFailed, "atomic replacement of the snapshot file failed");

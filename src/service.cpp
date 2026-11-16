@@ -273,6 +273,10 @@ Status CoordinatorService::publish_participant(const ServiceRequestContext& cont
       return Status(ErrorCode::kEnvelopeIncarnationStale,
                     "a newer boot incarnation for this participant has already been observed");
     }
+    if (published == AuthorityState::PublishResult::kRejectedSessionMismatch) {
+      return Status(ErrorCode::kEnvelopeSessionMismatch,
+                    "this boot incarnation of the participant is bound to another session");
+    }
     return Status::ok();
   }
 
@@ -295,6 +299,10 @@ Status CoordinatorService::publish_participant(const ServiceRequestContext& cont
   if (published == AuthorityState::PublishResult::kRejectedCapacity) {
     return Status(ErrorCode::kStateCapacityExceeded, "the participant table is full");
   }
+  if (published == AuthorityState::PublishResult::kRejectedSessionMismatch) {
+    return Status(ErrorCode::kEnvelopeSessionMismatch,
+                  "this boot incarnation of the participant is bound to another session");
+  }
   auto session = sessions_.find(context.session);
   if (session != sessions_.end()) {
     ++session->second.accepted_participants;
@@ -308,6 +316,14 @@ Status CoordinatorService::heartbeat(const ServiceRequestContext& context, Parti
     return Status(ErrorCode::kValidationParticipantUnset, "participant or incarnation identity is unset");
   }
   std::lock_guard<std::mutex> guard(mutex_);
+  // A heartbeat reasserts a boot, and a boot belongs to the session that
+  // published it: no other session can keep it alive.
+  const PeerLiveness stored = authority_.peer_snapshot(participant);
+  if (stored.participant.is_some() && stored.incarnation == incarnation &&
+      stored.bound_session.is_some() && stored.bound_session != context.session) {
+    return Status(ErrorCode::kEnvelopeSessionMismatch,
+                  "this boot incarnation of the participant is bound to another session");
+  }
   if (authority_.heartbeat(participant, incarnation, context.now_monotonic_ms, config_.participant_ttl_ms)) {
     return Status::ok();
   }
@@ -1025,13 +1041,18 @@ Status CoordinatorService::restore(const std::string& path, std::uint64_t now_mo
                   diagnostic.empty() ? "snapshot rejected" : diagnostic);
   }
   std::lock_guard<std::mutex> guard(mutex_);
-  Status status = authority_.restore_durable(contents.authority, now_monotonic_ms);
+  // A snapshot is applied as a whole or not at all.  The catalog validates its
+  // batch before it replaces anything, so it goes first; when the authority
+  // section is then refused, the catalog is put back as it was.
+  const std::vector<CollectiveRecord> previous = catalog_.export_all();
+  Status status = catalog_.load(contents.records, now_monotonic_ms);
   if (!status.is_ok()) {
     disposition = LoadDisposition::kRejectedImpossible;
     return status;
   }
-  status = catalog_.load(contents.records, now_monotonic_ms);
+  status = authority_.restore_durable(contents.authority, now_monotonic_ms);
   if (!status.is_ok()) {
+    static_cast<void>(catalog_.load(previous, now_monotonic_ms));
     disposition = LoadDisposition::kRejectedImpossible;
     return status;
   }

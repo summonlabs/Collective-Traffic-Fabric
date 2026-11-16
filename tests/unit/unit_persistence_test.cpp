@@ -4,9 +4,20 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "ctf/authority.hpp"
 #include "ctf/catalog.hpp"
 #include "ctf/persistence.hpp"
+#include "ctf/service.hpp"
 #include "support/synthetic.hpp"
 #include "support/temp_path.hpp"
 #include "support/test_framework.hpp"
@@ -271,6 +282,140 @@ CTF_TEST("persistence", "restore_never_resurrects_dynamic_state") {
   CTF_CHECK(!authority.congestion_available());
   CTF_CHECK_EQ(authority.peer_count(), 0u);
   CTF_CHECK_NE(authority.epoch(), before);
+}
+
+// ---------------------------------------------------------------------------
+// Replacement, all-or-nothing restore and generation identity
+// ---------------------------------------------------------------------------
+namespace {
+
+// Keeps a file open the way a backup or scanning tool does: for reading, while
+// allowing everybody else to read, write, rename and delete it.
+class SharedReader {
+ public:
+  explicit SharedReader(const std::string& path) {
+#if defined(_WIN32)
+    handle_ = ::CreateFileA(path.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+#else
+    file_ = std::fopen(path.c_str(), "rb");
+#endif
+  }
+  ~SharedReader() { close(); }
+  SharedReader(const SharedReader&) = delete;
+  SharedReader& operator=(const SharedReader&) = delete;
+
+  [[nodiscard]] bool is_open() const noexcept {
+#if defined(_WIN32)
+    return handle_ != INVALID_HANDLE_VALUE;
+#else
+    return file_ != nullptr;
+#endif
+  }
+  void close() noexcept {
+#if defined(_WIN32)
+    if (handle_ != INVALID_HANDLE_VALUE) {
+      ::CloseHandle(handle_);
+      handle_ = INVALID_HANDLE_VALUE;
+    }
+#else
+    if (file_ != nullptr) {
+      std::fclose(file_);
+      file_ = nullptr;
+    }
+#endif
+  }
+
+ private:
+#if defined(_WIN32)
+  HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+  std::FILE* file_ = nullptr;
+#endif
+};
+
+}  // namespace
+
+CTF_TEST("persistence", "a_snapshot_that_is_being_read_is_never_lost_by_a_replacement") {
+  TempFile file("shared-reader");
+  SnapshotStore store(file.path());
+  const SnapshotContents contents = make_contents(173);
+  CTF_CHECK_OK(store.save(contents, 100));
+
+  Status replaced = Status::ok();
+  {
+    SharedReader reader(file.path());
+    CTF_CHECK(reader.is_open());
+    // The replacement runs while another process still has the snapshot open.
+    replaced = store.save(contents, 200);
+  }
+  // Whatever the replacement reported, a complete snapshot must exist: the new
+  // one when it succeeded, the previous one when it did not.
+  SnapshotContents loaded;
+  std::string diagnostic;
+  const LoadDisposition disposition = store.load(loaded, &diagnostic);
+  CTF_CHECK_MSG(disposition == LoadDisposition::kLoaded, diagnostic);
+  CTF_CHECK_EQ(loaded.written_monotonic_ms, replaced.is_ok() ? 200u : 100u);
+  CTF_CHECK_EQ(loaded.records.size(), contents.records.size());
+}
+
+CTF_TEST("persistence", "a_rejected_restore_changes_nothing") {
+  TempFile file("rejected-restore");
+  SnapshotContents contents = make_contents(181);
+  // Every record is well formed, but two of them claim one identity, so the
+  // batch as a whole is impossible.
+  contents.records.push_back(contents.records.front());
+  SnapshotStore store(file.path());
+  CTF_CHECK_OK(store.save(contents, 300));
+
+  CoordinatorService service;
+  CTF_CHECK_OK(service.start(1));
+  CTF_CHECK(!service.has_policy());
+  LoadDisposition disposition = LoadDisposition::kMissing;
+  const Status restored = service.restore(file.path(), 2, disposition);
+  CTF_CHECK(!restored.is_ok());
+  CTF_CHECK_EQ(disposition, LoadDisposition::kRejectedImpossible);
+
+  // Nothing of the rejected snapshot is in force: not its policy, not its
+  // topology, not one of its definitions.
+  CTF_CHECK(!service.has_policy());
+  CTF_CHECK(service.authority().topology_generation().is_none());
+  CTF_CHECK_EQ(service.catalog().size(), 0u);
+  CTF_CHECK_OK(service.stop(3));
+}
+
+CTF_TEST("persistence", "a_generation_is_not_repeated_by_another_coordinator") {
+  ctf::test::IdFactory ids(191);
+  const CollectiveId id = ids.next();
+  const std::vector<ParticipantId> first_members = {ids.next(), ids.next()};
+  const std::vector<ParticipantId> second_members = {ids.next(), ids.next(), ids.next()};
+
+  // One collective identity, defined differently by two coordinators - which is
+  // what a peer sees when durable state is lost between two boots.  A generation
+  // names one definition, so the two must not share it: a request bound to the
+  // first would otherwise be current for the second.
+  CollectiveCatalog before;
+  CollectiveCatalog after;
+  const RegistrationOutcome first =
+      before.register_definition(make_definition(id, CollectiveClass::kAllReduce, first_members), 1);
+  const RegistrationOutcome second =
+      after.register_definition(make_definition(id, CollectiveClass::kAllReduce, second_members), 1);
+  CTF_CHECK_EQ(first.result, RegistrationResult::kRegistered);
+  CTF_CHECK_EQ(second.result, RegistrationResult::kRegistered);
+  CTF_CHECK(first.generation.is_some());
+  CTF_CHECK(second.generation.is_some());
+  CTF_CHECK_NE(first.generation, second.generation);
+
+  // The same holds for the generation a changed definition advances to.
+  const RegistrationOutcome advanced_before =
+      before.register_definition(make_definition(id, CollectiveClass::kAllReduce, second_members), 2);
+  const RegistrationOutcome advanced_after =
+      after.register_definition(make_definition(id, CollectiveClass::kAllReduce, first_members), 2);
+  CTF_CHECK_EQ(advanced_before.result, RegistrationResult::kGenerationAdvanced);
+  CTF_CHECK_EQ(advanced_after.result, RegistrationResult::kGenerationAdvanced);
+  CTF_CHECK_NE(advanced_before.generation, advanced_after.generation);
+  CTF_CHECK_NE(advanced_before.generation, first.generation);
 }
 
 CTF_TEST_MAIN()

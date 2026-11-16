@@ -276,6 +276,13 @@ AuthorityState::PublishResult AuthorityState::publish_liveness(const PeerLivenes
       if (stored == impl_->peers.end() || stored->second.state == ParticipantState::kLive ||
           stored->second.state == ParticipantState::kSuspect ||
           stored->second.state == ParticipantState::kAdvertised) {
+        if (stored != impl_->peers.end() && stored->second.bound_session.is_some() &&
+            stored->second.bound_session != liveness.bound_session) {
+          // The boot is current and belongs to the session that published it.
+          // Another session presenting the same incarnation would take the
+          // participant over, and could then fence it by closing.
+          return PublishResult::kRejectedSessionMismatch;
+        }
         impl_->peers[liveness.participant] = liveness;
         return PublishResult::kAccepted;
       }

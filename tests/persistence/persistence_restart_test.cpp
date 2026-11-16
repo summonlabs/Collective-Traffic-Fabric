@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -635,6 +636,45 @@ CTF_TEST("persistence_restart", "a_cancelled_collective_is_still_terminal_after_
     disconnect(restored, client);
     CTF_CHECK_OK(restored.stop(transport::monotonic_now_ms()));
   }
+}
+
+CTF_TEST("persistence_restart", "a_change_that_cannot_be_made_durable_is_not_acknowledged") {
+  // The snapshot path lies in a directory that does not exist yet, so no write
+  // of it can succeed.
+  const std::string directory =
+      std::string("ctf-restart-missing-") + std::to_string(transport::monotonic_now_ms());
+  const std::string snapshot_path = directory + "/state.ctfs";
+  std::error_code ignored;
+  std::filesystem::remove_all(directory, ignored);
+
+  CoordinatorConfig config = persistence_config(snapshot_path);
+  config.persist_on_mutation = true;
+  CoordinatorServer server(config);
+  CTF_CHECK_OK(server.start(server.now_ms()));
+  ClientSession client;
+  CTF_CHECK_OK(client.connect("127.0.0.1", server.port(), "durability", server.now_ms()));
+
+  ctf::test::IdFactory ids(223);
+  const CollectiveDefinition definition = ctf::test::make_definition(
+      ids.next(), CollectiveClass::kAllReduce, {ids.next(), ids.next()});
+  protocol::RegisterAckPayload refused_ack;
+  // The registration could not be written, so it must not be acknowledged.
+  CTF_CHECK_CODE(client.register_collective(definition, refused_ack), ErrorCode::kPersistenceOpenFailed);
+
+  // Once the snapshot can be written the same request is acknowledged, and what
+  // it acknowledges is in the file.
+  CTF_CHECK(std::filesystem::create_directory(directory, ignored));
+  protocol::RegisterAckPayload ack;
+  CTF_CHECK_OK(client.register_collective(definition, ack));
+  SnapshotStore store(snapshot_path);
+  SnapshotContents durable;
+  std::string diagnostic;
+  CTF_CHECK_MSG(store.load(durable, &diagnostic) == LoadDisposition::kLoaded, diagnostic);
+  CTF_CHECK_EQ(durable.records.size(), 1u);
+
+  disconnect(server, client);
+  CTF_CHECK_OK(server.stop(server.now_ms()));
+  std::filesystem::remove_all(directory, ignored);
 }
 
 CTF_TEST_MAIN()

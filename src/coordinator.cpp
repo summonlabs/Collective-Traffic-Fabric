@@ -332,7 +332,7 @@ struct CoordinatorHandler final : public transport::SessionHandler {
         if (!status.is_ok()) {
           ack.reasons.add(std::string(to_string(status.code())), status.message(), payload.definition.id);
         }
-        persist_if_configured();
+        if (!durable_or_refused(connection, frame)) return;
         send_typed(connection, state, protocol::MessageKind::kRegisterAck, frame, ack,
                    [](const protocol::RegisterAckPayload& value, std::vector<std::uint8_t>& out) {
                      return protocol::encode_register_ack(value, out);
@@ -355,7 +355,7 @@ struct CoordinatorHandler final : public transport::SessionHandler {
         if (!status.is_ok() && ack.reasons.empty()) {
           ack.reasons.add(std::string(to_string(status.code())), status.message(), payload.id);
         }
-        persist_if_configured();
+        if (!durable_or_refused(connection, frame)) return;
         send_typed(connection, state, protocol::MessageKind::kAttemptAck, frame, ack,
                    [](const protocol::AttemptAckPayload& value, std::vector<std::uint8_t>& out) {
                      return protocol::encode_attempt_ack(value, out);
@@ -399,7 +399,7 @@ struct CoordinatorHandler final : public transport::SessionHandler {
         if (!status.is_ok() && ack.reasons.empty()) {
           ack.reasons.add(std::string(to_string(status.code())), status.message(), payload.id);
         }
-        persist_if_configured();
+        if (!durable_or_refused(connection, frame)) return;
         send_typed(connection, state, protocol::MessageKind::kLifecycleAck, frame, ack,
                    [](const protocol::LifecycleAckPayload& value, std::vector<std::uint8_t>& out) {
                      return protocol::encode_lifecycle_ack(value, out);
@@ -459,7 +459,7 @@ struct CoordinatorHandler final : public transport::SessionHandler {
           reasons.add(std::string(to_string(code)), "evidence ingestion failed");
         }
         ack.reasons = reasons;
-        persist_if_configured();
+        if (!durable_or_refused(connection, frame)) return;
         send_typed(connection, state, protocol::MessageKind::kEvidenceAck, frame, ack,
                    [](const protocol::EvidenceAckPayload& value, std::vector<std::uint8_t>& out) {
                      return protocol::encode_evidence_ack(value, out);
@@ -537,7 +537,7 @@ struct CoordinatorHandler final : public transport::SessionHandler {
         if (!status.is_ok() && ack.reasons.empty()) {
           ack.reasons.add(std::string(to_string(status.code())), status.message());
         }
-        persist_if_configured();
+        if (!durable_or_refused(connection, frame)) return;
         send_typed(connection, state, protocol::MessageKind::kInstallPolicyAck, frame, ack,
                    [](const protocol::InstallPolicyAckPayload& value, std::vector<std::uint8_t>& out) {
                      return protocol::encode_install_policy_ack(value, out);
@@ -576,10 +576,17 @@ struct CoordinatorHandler final : public transport::SessionHandler {
     send_error(connection, frame, status.code(), status.message());
   }
 
-  void persist_if_configured() {
-    if (!owner_.config_.persist_on_mutation) return;
+  // Writes the snapshot when the coordinator persists on every change.  An
+  // acknowledgement never precedes its durability point: when the write fails
+  // the peer is told so instead of being acknowledged.  The change stays
+  // pending, so the next request that reaches this point writes it.
+  [[nodiscard]] bool durable_or_refused(const transport::Connection& connection,
+                                        const protocol::Frame& frame) {
+    if (!owner_.config_.persist_on_mutation || !owner_.service_.persistence_configured()) return true;
     const Status status = owner_.service_.flush(owner_.now_ms());
-    static_cast<void>(status);
+    if (status.is_ok()) return true;
+    send_error(connection, frame, status.code(), status.message());
+    return false;
   }
 
   CoordinatorServer& owner_;

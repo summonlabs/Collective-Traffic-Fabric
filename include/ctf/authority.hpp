@@ -92,7 +92,16 @@ class AuthorityState {
   // ---- participants --------------------------------------------------------
   // Publication is authoritative: it either installs a strictly newer
   // incarnation or reports that the caller is fenced.
-  enum class PublishResult : std::uint8_t { kAccepted = 0, kFencedStaleIncarnation = 1, kRejectedCapacity = 2, kRejectedInvalid = 3 };
+  // kRejectedSessionMismatch: the boot incarnation is live and bound to another
+  // session.  Only that session, or a strictly greater incarnation, may speak
+  // for the participant.
+  enum class PublishResult : std::uint8_t {
+    kAccepted = 0,
+    kFencedStaleIncarnation = 1,
+    kRejectedCapacity = 2,
+    kRejectedInvalid = 3,
+    kRejectedSessionMismatch = 4
+  };
   PublishResult publish_liveness(const PeerLiveness& liveness);
   [[nodiscard]] bool heartbeat(ParticipantId participant, BootIncarnation incarnation,
                               std::uint64_t now_monotonic_ms, std::uint64_t ttl_ms);

@@ -389,4 +389,49 @@ CTF_TEST("authority", "the_authority_ladder_grants_nothing_until_every_rung_is_p
   }
 }
 
+CTF_TEST("authority", "a_participant_stays_bound_to_the_session_that_published_it") {
+  CoordinatorService service;
+  CTF_CHECK_OK(service.start(1));
+  SessionBinding owner;
+  SessionBinding other;
+  CTF_CHECK_OK(service.open_session("owner", 1, owner));
+  CTF_CHECK_OK(service.open_session("other", 1, other));
+  ServiceRequestContext owner_context;
+  owner_context.session = owner.id;
+  owner_context.incarnation = owner.incarnation;
+  owner_context.epoch = owner.epoch;
+  owner_context.now_monotonic_ms = 10;
+  ServiceRequestContext other_context;
+  other_context.session = other.id;
+  other_context.incarnation = other.incarnation;
+  other_context.epoch = other.epoch;
+  other_context.now_monotonic_ms = 11;
+
+  ctf::test::IdFactory ids(211);
+  const ParticipantId participant = ids.next();
+  const BootIncarnation boot = ids.next();
+  const NodeId node = ids.next();
+  CTF_CHECK_OK(service.publish_participant(owner_context, participant, boot, node, ParticipantState::kLive));
+
+  // Another session presents the same participant under the same boot.  It does
+  // not own that boot, so it can neither take the participant over nor keep it
+  // alive.
+  CTF_CHECK_CODE(
+      service.publish_participant(other_context, participant, boot, node, ParticipantState::kLive),
+      ErrorCode::kEnvelopeSessionMismatch);
+  CTF_CHECK_CODE(service.heartbeat(other_context, participant, boot), ErrorCode::kEnvelopeSessionMismatch);
+  CTF_CHECK_EQ(service.authority().peer_snapshot(participant).bound_session, owner.id);
+
+  // Closing the other session therefore fences nothing of the owner's.
+  CTF_CHECK_OK(service.close_session(other.id, 20));
+  CTF_CHECK(service.authority().peer_snapshot(participant).is_current(30));
+  owner_context.now_monotonic_ms = 30;
+  CTF_CHECK_OK(service.heartbeat(owner_context, participant, boot));
+
+  // Closing the session that does own the participant fences it.
+  CTF_CHECK_OK(service.close_session(owner.id, 40));
+  CTF_CHECK(!service.authority().peer_snapshot(participant).is_current(41));
+  CTF_CHECK_OK(service.stop(50));
+}
+
 CTF_TEST_MAIN()
