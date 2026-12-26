@@ -45,6 +45,20 @@ class GenerationHistory {
   std::vector<Identity> seen_;
 };
 
+namespace {
+
+// Liveness that ran out is fenced as soon as anybody speaks for it again, also
+// when no sweep has run since: the boot it described has ended.
+bool fence_if_lapsed(PeerLiveness& stored, std::uint64_t now_monotonic_ms) {
+  if (stored.state != ParticipantState::kLive || now_monotonic_ms < stored.expires_at_monotonic_ms) {
+    return false;
+  }
+  stored.state = ParticipantState::kFenced;
+  return true;
+}
+
+}  // namespace
+
 struct AuthorityState::Impl {
   mutable std::mutex mutex;
   CoordinatorEpoch epoch{};
@@ -283,6 +297,9 @@ AuthorityState::PublishResult AuthorityState::publish_liveness(const PeerLivenes
           // participant over, and could then fence it by closing.
           return PublishResult::kRejectedSessionMismatch;
         }
+        if (stored != impl_->peers.end() && fence_if_lapsed(stored->second, liveness.last_seen_monotonic_ms)) {
+          return PublishResult::kFencedStaleIncarnation;
+        }
         impl_->peers[liveness.participant] = liveness;
         return PublishResult::kAccepted;
       }
@@ -450,14 +467,29 @@ Status AuthorityState::restore_durable(const DurableAuthority& durable, std::uin
   }
   std::lock_guard<std::mutex> guard(impl_->mutex);
   impl_->last_durable_epoch = durable.last_epoch;
+  // The durable record replaces what was here as a whole: an axis it does not
+  // state is absent afterwards, never left over from before.
+  impl_->topology_generation = durable.topology_generation;
+  impl_->topology.reset();
   if (durable.topology_generation.is_some()) {
-    impl_->topology_generation = durable.topology_generation;
-    impl_->topology = std::make_shared<const TopologyEvidence>(durable.topology);
+    TopologyEvidence topology = durable.topology;
+    // The capture instant was read from the clock of an earlier boot.  One that
+    // lies ahead of this clock would keep the description fresh indefinitely.
+    topology.captured_monotonic_ms = std::min(topology.captured_monotonic_ms, now_monotonic_ms);
+    impl_->topology = std::make_shared<const TopologyEvidence>(std::move(topology));
+    // A restored generation has been accepted: once superseded it stays so.
+    impl_->topology_history.remember(durable.topology_generation);
   }
+  impl_->policy_generation = durable.policy_generation;
+  impl_->policy.reset();
   if (durable.policy_generation.is_some()) {
-    impl_->policy_generation = durable.policy_generation;
     impl_->policy = std::make_shared<const TrafficPolicy>(durable.policy);
+    impl_->policy_history.remember(durable.policy_generation);
   }
+  // Nothing decided before the restore is current after it.
+  CoordinatorEpoch advanced = mint_identity();
+  while (advanced == impl_->epoch || advanced == durable.last_epoch) advanced = mint_identity();
+  impl_->epoch = advanced;
   // Dynamic state is cleared on restore, always.  A restart must not resurrect
   // capacity, congestion or liveness, even when the caller asks for a restore
   // of state that was persisted moments earlier.

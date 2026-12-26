@@ -119,10 +119,17 @@ HistoryStatus DecisionHistory::find_attempt(CollectiveId id, CollectiveAttemptId
 void DecisionHistory::bind_correlation(std::uint64_t correlation, std::uint64_t ordinal) {
   std::lock_guard<std::mutex> guard(mutex_);
   if (correlation == 0) return;
-  if (correlations_.size() >= capacity_) {
-    correlations_.clear();
+  const Identity key(correlation, 0);
+  correlations_[key] = ordinal;
+  correlation_order_.emplace_back(ordinal, key);
+  // Only the oldest binding makes room, so a retained decision keeps its own.
+  while (correlation_order_.size() > capacity_) {
+    const auto oldest = correlations_.find(correlation_order_.front().second);
+    if (oldest != correlations_.end() && oldest->second == correlation_order_.front().first) {
+      correlations_.erase(oldest);
+    }
+    correlation_order_.pop_front();
   }
-  correlations_[Identity(correlation, 0)] = ordinal;
 }
 
 HistoryStatus DecisionHistory::find_correlation(std::uint64_t correlation, DecisionRecord& out) const {
@@ -175,6 +182,7 @@ void DecisionHistory::clear() {
   std::lock_guard<std::mutex> guard(mutex_);
   records_.clear();
   correlations_.clear();
+  correlation_order_.clear();
   first_ordinal_ = 1;
   next_ordinal_ = 1;
   evicted_ = 0;

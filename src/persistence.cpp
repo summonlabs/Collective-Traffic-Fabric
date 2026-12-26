@@ -7,6 +7,9 @@
 // counts, bounded strings, no trailing bytes, no partial application.
 #include "ctf/persistence.hpp"
 
+#include <array>
+#include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -24,6 +27,7 @@
 
 #include <fcntl.h>
 #include <io.h>
+#include <process.h>
 #include <sys/stat.h>
 #else
 #include <fcntl.h>
@@ -39,18 +43,18 @@ constexpr std::uint32_t kDigestBytes = kSnapshotDigestBytes;
 
 // ---- CRC-32 (IEEE 802.3, reflected) ---------------------------------------
 std::uint32_t crc32_update(std::uint32_t crc, const std::uint8_t* data, std::size_t size) noexcept {
-  static std::uint32_t table[256];
-  static bool initialized = false;
-  if (!initialized) {
+  // Built once, by whichever thread comes first, before any thread reads it.
+  static const std::array<std::uint32_t, 256> table = [] {
+    std::array<std::uint32_t, 256> built{};
     for (std::uint32_t index = 0; index < 256; ++index) {
       std::uint32_t value = index;
       for (int bit = 0; bit < 8; ++bit) {
         value = (value & 1u) != 0u ? (value >> 1) ^ 0xEDB88320u : (value >> 1);
       }
-      table[index] = value;
+      built[index] = value;
     }
-    initialized = true;
-  }
+    return built;
+  }();
   crc = ~crc;
   for (std::size_t index = 0; index < size; ++index) {
     crc = table[(crc ^ data[index]) & 0xFFu] ^ (crc >> 8);
@@ -461,10 +465,34 @@ bool read_policy(SnapReader& reader, TrafficPolicy& policy) {
 }
 
 // ---- OS helpers ------------------------------------------------------------
+
+// Opens a snapshot for reading.  Only a file that is not there is absent; every
+// other failure leaves the question open and is reported as such.
+std::FILE* open_existing(const std::string& path, bool& absent) {
+  std::FILE* file = nullptr;
+#if defined(_WIN32)
+  const int error = fopen_s(&file, path.c_str(), "rb");
+#else
+  errno = 0;
+  file = std::fopen(path.c_str(), "rb");
+  const int error = file != nullptr ? 0 : errno;
+#endif
+  if (error != 0) file = nullptr;
+  absent = error == ENOENT;
+  return file;
+}
+
 Status write_all(const std::string& path, const std::vector<std::uint8_t>& bytes, bool& rename_failed) {
   rename_failed = false;
-  std::string temporary = path;
-  temporary += ".tmp";
+  // Unique, so two writers never share a half written file.
+  static std::atomic<std::uint64_t> counter{0};
+#if defined(_WIN32)
+  const long long process = ::_getpid();
+#else
+  const long long process = ::getpid();
+#endif
+  const std::string temporary = path + "." + std::to_string(process) + "-" +
+                                std::to_string(counter.fetch_add(1, std::memory_order_relaxed)) + ".tmp";
   std::FILE* file = nullptr;
 #if defined(_WIN32)
   if (fopen_s(&file, temporary.c_str(), "wb") != 0) file = nullptr;
@@ -488,16 +516,15 @@ Status write_all(const std::string& path, const std::vector<std::uint8_t>& bytes
     return Status(ErrorCode::kPersistenceWriteFailed, "flush failed while persisting the snapshot");
   }
 #if defined(_WIN32)
-  const int descriptor = _fileno(file);
-  if (descriptor >= 0) {
-    _commit(descriptor);
-  }
+  const bool synchronized = _commit(_fileno(file)) == 0;
 #else
-  const int descriptor = fileno(file);
-  if (descriptor >= 0) {
-    ::fsync(descriptor);
-  }
+  const bool synchronized = ::fsync(fileno(file)) == 0;
 #endif
+  if (!synchronized) {
+    std::fclose(file);
+    std::remove(temporary.c_str());
+    return Status(ErrorCode::kPersistenceWriteFailed, "the snapshot could not be written to the device");
+  }
   if (std::fclose(file) != 0) {
     std::remove(temporary.c_str());
     return Status(ErrorCode::kPersistenceWriteFailed, "close failed while persisting the snapshot");
@@ -519,6 +546,19 @@ Status write_all(const std::string& path, const std::vector<std::uint8_t>& bytes
     rename_failed = true;
     return Status(ErrorCode::kPersistenceRenameFailed, "atomic replacement of the snapshot file failed");
   }
+#if !defined(_WIN32)
+  // The new name is durable once the directory that holds it is.
+  const std::size_t slash = path.find_last_of('/');
+  const std::string directory = slash == std::string::npos ? "." : path.substr(0, slash + 1);
+  const int directory_descriptor = ::open(directory.c_str(), O_RDONLY);
+  if (directory_descriptor >= 0) {
+    const bool named = ::fsync(directory_descriptor) == 0;
+    ::close(directory_descriptor);
+    if (!named) {
+      return Status(ErrorCode::kPersistenceWriteFailed, "the snapshot name could not be written to the device");
+    }
+  }
+#endif
   return Status::ok();
 }
 
@@ -768,15 +808,10 @@ Status decode_snapshot(const std::vector<std::uint8_t>& bytes, SnapshotContents&
 SnapshotStore::SnapshotStore(std::string path) : path_(std::move(path)) {}
 
 bool SnapshotStore::exists() const {
-  std::FILE* file = nullptr;
-#if defined(_WIN32)
-  if (fopen_s(&file, path_.c_str(), "rb") != 0) file = nullptr;
-#else
-  file = std::fopen(path_.c_str(), "rb");
-#endif
-  if (file == nullptr) return false;
-  std::fclose(file);
-  return true;
+  bool absent = false;
+  std::FILE* file = open_existing(path_, absent);
+  if (file != nullptr) std::fclose(file);
+  return !path_.empty() && !absent;
 }
 
 Status SnapshotStore::save(const SnapshotContents& contents, std::uint64_t now_monotonic_ms) {
@@ -799,15 +834,13 @@ LoadDisposition SnapshotStore::load(SnapshotContents& out, std::string* diagnost
     if (diagnostic != nullptr) *diagnostic = "no snapshot path is configured";
     return LoadDisposition::kRejectedIo;
   }
-  std::FILE* file = nullptr;
-#if defined(_WIN32)
-  if (fopen_s(&file, path_.c_str(), "rb") != 0) file = nullptr;
-#else
-  file = std::fopen(path_.c_str(), "rb");
-#endif
+  bool absent = false;
+  std::FILE* file = open_existing(path_, absent);
   if (file == nullptr) {
-    if (diagnostic != nullptr) *diagnostic = "snapshot file is absent";
-    return LoadDisposition::kMissing;
+    if (diagnostic != nullptr) {
+      *diagnostic = absent ? "snapshot file is absent" : "snapshot file exists but could not be opened";
+    }
+    return absent ? LoadDisposition::kMissing : LoadDisposition::kRejectedIo;
   }
   std::vector<std::uint8_t> bytes;
   std::uint8_t buffer[64 * 1024];

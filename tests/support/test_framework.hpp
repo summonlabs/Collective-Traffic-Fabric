@@ -166,12 +166,15 @@ struct SeedScope {
 }
 
 inline int run_all(int argc, char** argv) {
-  const char* filter = argc > 1 ? argv[1] : "";
+  // "--case NAME" runs exactly one case; a name that matches none is a failure,
+  // so a misspelled selection can never look like a pass.
+  const bool exact = argc > 1 && std::strcmp(argv[1], "--case") == 0;
+  const char* filter = exact ? (argc > 2 ? argv[2] : "") : (argc > 1 ? argv[1] : "");
   std::size_t passed = 0;
   std::size_t failed = 0;
   std::vector<std::string> failures;
   for (const Case& entry : Registry::instance().cases()) {
-    if (!filter_matches(filter, entry)) continue;
+    if (exact ? entry.name != filter : !filter_matches(filter, entry)) continue;
     std::cout << "[ RUN  ] " << entry.suite << "." << entry.name << std::endl;
     try {
       entry.body();
@@ -198,6 +201,7 @@ inline int run_all(int argc, char** argv) {
   for (const std::string& failure : failures) {
     std::cout << "  FAILED " << failure << std::endl;
   }
+  if (exact && passed + failed == 0) return 1;
   return failed == 0 ? 0 : 1;
 }
 

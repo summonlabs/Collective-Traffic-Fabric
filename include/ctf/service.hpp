@@ -218,6 +218,9 @@ class CoordinatorService {
     persistence_dirty_ = true;
   }
 
+  // Held for a whole durable write, and always taken before mutex_: two writes
+  // that overlap could otherwise leave the older state in the file.
+  std::mutex flush_mutex_;
   mutable std::mutex mutex_;
   ServiceConfig config_;
   AuthorityState authority_;

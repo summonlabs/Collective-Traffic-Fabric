@@ -148,6 +148,7 @@ struct TokenBucketState {
   std::uint64_t rate_bps = 0;
   std::uint64_t burst_bytes = 0;
   bool initialized = false;
+  std::uint64_t carried_per_mille = 0;  // thousandths of a byte earned but not yet granted
 };
 
 class TokenBucket {

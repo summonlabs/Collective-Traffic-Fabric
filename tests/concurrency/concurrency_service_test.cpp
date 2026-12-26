@@ -227,7 +227,7 @@ CTF_TEST("concurrency_service", "concurrent_evidence_ingest_keeps_generations_mo
       barrier.arrive_and_wait();
       for (int round = 0; round < 20; ++round) {
         CongestionEvidence evidence =
-            ctf::test::make_congestion(harness.fabric.topology, 200 + index * 100 + round, 1000);
+            ctf::test::make_congestion(harness.fabric.topology, 200 + index * 100 + static_cast<std::size_t>(round), 1000);
         evidence.topology_generation = topology_generation;
         evidence.captured_monotonic_ms = harness.now_ms();
         evidence.valid_for_ms = 60000;
@@ -398,7 +398,7 @@ CTF_TEST("concurrency_service", "authority_snapshot_under_concurrent_mutation_is
     mutators.emplace_back([&, index]() {
       for (int round = 0; round < 200; ++round) {
         CongestionEvidence evidence =
-            ctf::test::make_congestion(harness.fabric.topology, 900 + index * 1000 + round,
+            ctf::test::make_congestion(harness.fabric.topology, static_cast<std::uint64_t>(900 + index * 1000 + round),
                                        static_cast<std::uint32_t>(round % 10000));
         evidence.topology_generation = harness.service.authority().topology_generation();
         evidence.captured_monotonic_ms = harness.now_ms();
@@ -412,7 +412,8 @@ CTF_TEST("concurrency_service", "authority_snapshot_under_concurrent_mutation_is
   }
   for (int index = 0; index < 3; ++index) {
     readers.emplace_back([&]() {
-      while (!stop.load(std::memory_order_acquire)) {
+      // At least one each, also when the mutators finish before a reader starts.
+      do {
         const EvaluationSnapshot snapshot = harness.service.authority().snapshot(harness.now_ms());
         // A snapshot is internally consistent: its generation fields agree with
         // the evidence it carries, whatever a mutator was doing at the time.
@@ -429,7 +430,7 @@ CTF_TEST("concurrency_service", "authority_snapshot_under_concurrent_mutation_is
         }
         CTF_CHECK(snapshot.peers.size() <= limits::kPeersMax);
         ++snapshots;
-      }
+      } while (!stop.load(std::memory_order_acquire));
     });
   }
   for (std::thread& worker : mutators) worker.join();

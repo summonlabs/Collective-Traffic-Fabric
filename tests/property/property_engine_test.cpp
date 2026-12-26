@@ -119,9 +119,9 @@ CTF_TEST("property_engine", "randomized_decisions_respect_every_invariant") {
     ctf::test::SyntheticWorld world(seed + static_cast<std::uint64_t>(step), racks, nodes_per_rack,
                                     rng.below(10001));
     const std::uint32_t utilization = rng.below(10001);
-    world.congestion = ctf::test::make_congestion(world.fabric.topology, seed + 1000 + step, utilization,
+    world.congestion = ctf::test::make_congestion(world.fabric.topology, seed + 1000 + static_cast<std::uint64_t>(step), utilization,
                                                   1000 + rng.below(4000));
-    world.capacity = ctf::test::make_capacity(world.fabric.topology, seed + 2000 + step, utilization,
+    world.capacity = ctf::test::make_capacity(world.fabric.topology, seed + 2000 + static_cast<std::uint64_t>(step), utilization,
                                               100 + rng.below(901));
     world.rebuild(rng.below(500));
 
@@ -282,8 +282,8 @@ CTF_TEST("property_engine", "capacity_clamping_never_exceeds_the_observation") {
     ctf::test::SyntheticWorld world(seed + static_cast<std::uint64_t>(step), 2, 2, rng.below(10001));
     const std::uint32_t utilization = rng.below(10001);
     const std::uint64_t fraction = 1 + rng.below(1000);
-    world.capacity = ctf::test::make_capacity(world.fabric.topology, seed + 500 + step, utilization, fraction);
-    world.congestion = ctf::test::make_congestion(world.fabric.topology, seed + 900 + step, utilization);
+    world.capacity = ctf::test::make_capacity(world.fabric.topology, seed + 500 + static_cast<std::uint64_t>(step), utilization, fraction);
+    world.congestion = ctf::test::make_congestion(world.fabric.topology, seed + 900 + static_cast<std::uint64_t>(step), utilization);
     world.rebuild(10);
     CollectiveDefinition definition =
         ctf::test::make_definition(mint_identity(), CollectiveClass::kAllReduce, world.participants, "cap");

@@ -83,6 +83,7 @@ Status CoordinatorService::start(std::uint64_t now_monotonic_ms) {
 }
 
 Status CoordinatorService::stop(std::uint64_t now_monotonic_ms) {
+  std::lock_guard<std::mutex> writing(flush_mutex_);
   SnapshotContents contents;
   std::string path;
   std::uint64_t captured_sequence = 0;
@@ -255,56 +256,43 @@ Status CoordinatorService::publish_participant(const ServiceRequestContext& cont
   if (participant.is_none() || incarnation.is_none()) {
     return Status(ErrorCode::kValidationParticipantUnset, "participant or incarnation identity is unset");
   }
-  if (!participant_state_holds_authority(state)) {
-    // Only a live publication creates authority.  Any other state is accepted
-    // as an observation but never grants traffic permission.
-    std::lock_guard<std::mutex> guard(mutex_);
-    PeerLiveness liveness;
-    liveness.participant = participant;
-    liveness.incarnation = incarnation;
-    liveness.state = state;
-    liveness.node = node;
-    liveness.bound_session = context.session;
-    liveness.last_seen_monotonic_ms = context.now_monotonic_ms;
-    liveness.expires_at_monotonic_ms = context.now_monotonic_ms;
-    const auto published = authority_.publish_liveness(liveness);
-    if (published == AuthorityState::PublishResult::kFencedStaleIncarnation) {
-      ++counters_.fences;
-      return Status(ErrorCode::kEnvelopeIncarnationStale,
-                    "a newer boot incarnation for this participant has already been observed");
-    }
-    if (published == AuthorityState::PublishResult::kRejectedSessionMismatch) {
-      return Status(ErrorCode::kEnvelopeSessionMismatch,
-                    "this boot incarnation of the participant is bound to another session");
-    }
-    return Status::ok();
+  std::lock_guard<std::mutex> guard(mutex_);
+  const Status authority = check_context_locked(context, nullptr);
+  if (!authority.is_ok()) return authority;
+  // Only a live publication creates authority.  Any other state is accepted as
+  // an observation but never grants traffic permission.
+  const bool live = participant_state_holds_authority(state);
+  if (node.is_none()) {
+    // A boot that states no node keeps the one it stated before.
+    const PeerLiveness stored = authority_.peer_snapshot(participant);
+    if (stored.incarnation == incarnation) node = stored.node;
   }
-
   PeerLiveness liveness;
   liveness.participant = participant;
   liveness.incarnation = incarnation;
-  liveness.state = ParticipantState::kLive;
+  liveness.state = state;
   liveness.node = node;
   liveness.bound_session = context.session;
   liveness.last_seen_monotonic_ms = context.now_monotonic_ms;
-  liveness.expires_at_monotonic_ms = context.now_monotonic_ms + config_.participant_ttl_ms;
-
-  std::lock_guard<std::mutex> guard(mutex_);
-  const auto published = authority_.publish_liveness(liveness);
-  if (published == AuthorityState::PublishResult::kFencedStaleIncarnation) {
-    ++counters_.fences;
-    return Status(ErrorCode::kEnvelopeIncarnationStale,
-                  "a newer boot incarnation for this participant has already been observed");
-  }
-  if (published == AuthorityState::PublishResult::kRejectedCapacity) {
-    return Status(ErrorCode::kStateCapacityExceeded, "the participant table is full");
-  }
-  if (published == AuthorityState::PublishResult::kRejectedSessionMismatch) {
-    return Status(ErrorCode::kEnvelopeSessionMismatch,
-                  "this boot incarnation of the participant is bound to another session");
+  liveness.expires_at_monotonic_ms = context.now_monotonic_ms + (live ? config_.participant_ttl_ms : 0);
+  switch (authority_.publish_liveness(liveness)) {
+    case AuthorityState::PublishResult::kAccepted:
+      break;
+    case AuthorityState::PublishResult::kFencedStaleIncarnation:
+      ++counters_.fences;
+      return Status(ErrorCode::kEnvelopeIncarnationStale,
+                    "a newer boot incarnation for this participant has already been observed");
+    case AuthorityState::PublishResult::kRejectedCapacity:
+      return Status(ErrorCode::kStateCapacityExceeded, "the participant table is full");
+    case AuthorityState::PublishResult::kRejectedSessionMismatch:
+      return Status(ErrorCode::kEnvelopeSessionMismatch,
+                    "this boot incarnation of the participant is bound to another session");
+    case AuthorityState::PublishResult::kRejectedInvalid:
+    default:
+      return Status(ErrorCode::kStateNotLive, "the publication does not state what the participant is");
   }
   auto session = sessions_.find(context.session);
-  if (session != sessions_.end()) {
+  if (live && session != sessions_.end()) {
     ++session->second.accepted_participants;
   }
   return Status::ok();
@@ -318,11 +306,25 @@ Status CoordinatorService::heartbeat(const ServiceRequestContext& context, Parti
   std::lock_guard<std::mutex> guard(mutex_);
   // A heartbeat reasserts a boot, and a boot belongs to the session that
   // published it: no other session can keep it alive.
+  const Status authority = check_context_locked(context, nullptr);
+  if (!authority.is_ok()) return authority;
   const PeerLiveness stored = authority_.peer_snapshot(participant);
   if (stored.participant.is_some() && stored.incarnation == incarnation &&
       stored.bound_session.is_some() && stored.bound_session != context.session) {
     return Status(ErrorCode::kEnvelopeSessionMismatch,
                   "this boot incarnation of the participant is bound to another session");
+  }
+  // Publishing a liveness record is the only thing that creates authority.  A
+  // heartbeat for a boot nobody published as live has nothing to reassert.
+  if (stored.participant.is_none() || stored.incarnation < incarnation ||
+      stored.state == ParticipantState::kAdvertised || stored.state == ParticipantState::kSuspect) {
+    return Status(ErrorCode::kStateNotLive,
+                  "no live publication exists for this boot; a heartbeat never creates one");
+  }
+  if (stored.state == ParticipantState::kLive && context.now_monotonic_ms >= stored.expires_at_monotonic_ms) {
+    // It lapsed before this heartbeat arrived.  Fencing it here keeps the rule
+    // independent of how often somebody sweeps.
+    static_cast<void>(authority_.expire_due(context.now_monotonic_ms));
   }
   if (authority_.heartbeat(participant, incarnation, context.now_monotonic_ms, config_.participant_ttl_ms)) {
     return Status::ok();
@@ -344,8 +346,17 @@ Status CoordinatorService::register_collective(const ServiceRequestContext& cont
   if (!running_) {
     return Status(ErrorCode::kStateShuttingDown, "the coordinator is not running");
   }
-  if (sessions_.find(context.session) == sessions_.end()) {
-    return Status(ErrorCode::kEnvelopeSessionUnknown, "unknown session");
+  const Status authority = check_context_locked(context, nullptr);
+  if (!authority.is_ok()) return authority;
+  if (!persistence_path_.empty() && catalog_.size() >= limits::kSnapshotCollectivesMax &&
+      !catalog_.contains(definition.id)) {
+    // One definition more than a snapshot can hold would make every later write
+    // fail, so it is refused while the others are still durable.
+    out = RegistrationOutcome{};
+    out.result = RegistrationResult::kRejectedCapacity;
+    out.reasons.add("snapshot_capacity_exhausted", "the durable snapshot cannot hold another definition",
+                    definition.id);
+    return Status(ErrorCode::kStateCapacityExceeded, "the durable collective bound has been reached");
   }
   RegistrationOutcome outcome = catalog_.register_definition(definition, context.now_monotonic_ms);
   out = outcome;
@@ -357,6 +368,7 @@ Status CoordinatorService::register_collective(const ServiceRequestContext& cont
     case RegistrationResult::kGenerationAdvanced:
       ++counters_.registrations;
       ++counters_.generation_advances;
+      admission_.forget_collective(definition.id);
       mark_durable_mutation();
       break;
     case RegistrationResult::kUnchanged:
@@ -383,6 +395,8 @@ Status CoordinatorService::begin_attempt(const ServiceRequestContext& context, C
   if (!running_) {
     return Status(ErrorCode::kStateShuttingDown, "the coordinator is not running");
   }
+  const Status authority = check_context_locked(context, nullptr);
+  if (!authority.is_ok()) return authority;
   const CollectiveRecord* record = catalog_.find(id);
   if (record == nullptr) {
     outcome.reasons.add("collective_unknown", "no durable definition exists for this identity", id);
@@ -418,6 +432,7 @@ Status CoordinatorService::begin_attempt(const ServiceRequestContext& context, C
   if (CollectiveRecord* mutable_record = catalog_.find_mutable(id); mutable_record != nullptr) {
     mutable_record->attempt_transfer_bytes = transfer_bytes;
   }
+  admission_.forget_collective(id);
   const CollectiveRecord* updated = catalog_.find(id);
   outcome.previous_attempt = previous;
   outcome.state = updated != nullptr ? updated->state : CollectiveState::kPlanning;
@@ -432,6 +447,11 @@ Status CoordinatorService::cancel_collective(const ServiceRequestContext& contex
                                              CollectiveGeneration generation, CollectiveAttemptId attempt,
                                              CollectiveState& out_state, ReasonChain& reasons) {
   std::lock_guard<std::mutex> guard(mutex_);
+  if (!running_) {
+    return Status(ErrorCode::kStateShuttingDown, "the coordinator is not running");
+  }
+  const Status authority = check_context_locked(context, &reasons);
+  if (!authority.is_ok()) return authority;
   const CollectiveRecord* record = catalog_.find(id);
   if (record == nullptr) {
     reasons.add("collective_unknown", "no durable definition exists for this identity", id);
@@ -469,6 +489,7 @@ Status CoordinatorService::cancel_collective(const ServiceRequestContext& contex
               "cannot restore it",
               id);
   ++counters_.cancellations;
+  admission_.forget_collective(id);
   mark_durable_mutation();
   return Status::ok();
 }
@@ -477,6 +498,11 @@ Status CoordinatorService::retire_collective(const ServiceRequestContext& contex
                                              CollectiveGeneration generation, CollectiveAttemptId attempt,
                                              CollectiveState& out_state, ReasonChain& reasons) {
   std::lock_guard<std::mutex> guard(mutex_);
+  if (!running_) {
+    return Status(ErrorCode::kStateShuttingDown, "the coordinator is not running");
+  }
+  const Status authority = check_context_locked(context, &reasons);
+  if (!authority.is_ok()) return authority;
   const CollectiveRecord* record = catalog_.find(id);
   if (record == nullptr) {
     reasons.add("collective_unknown", "no durable definition exists for this identity", id);
@@ -506,6 +532,7 @@ Status CoordinatorService::retire_collective(const ServiceRequestContext& contex
   out_state = CollectiveState::kRetired;
   reasons.add("retired", "the durable definition is retired and never resurrected", id);
   ++counters_.retirements;
+  admission_.forget_collective(id);
   mark_durable_mutation();
   return Status::ok();
 }
@@ -518,18 +545,16 @@ Status CoordinatorService::plan_flow_group(const ServiceRequestContext& context,
     if (!running_) {
       return Status(ErrorCode::kStateShuttingDown, "the coordinator is not running");
     }
-    if (context.session.is_some()) {
-      auto session = sessions_.find(context.session);
-      if (session == sessions_.end()) {
-        return Status(ErrorCode::kEnvelopeSessionUnknown, "unknown session");
-      }
-      if (session->second.incarnation != context.incarnation) {
-        return Status(ErrorCode::kEnvelopeSessionMismatch, "session incarnation does not match");
-      }
-      if (context.epoch.is_some() && context.epoch != authority_.epoch()) {
-        return Status(ErrorCode::kEnvelopeEpochStale, "stale coordinator epoch");
-      }
-    }
+    const Status authority = check_context_locked(context, nullptr);
+    if (!authority.is_ok()) return authority;
+    // Every answer is counted, retained and correlated the same way, whatever it
+    // says: a refusal has to be explainable later just like an admission.
+    const auto conclude = [this, &context](DecisionRecord& answer) {
+      ++counters_.decisions;
+      const std::uint64_t ordinal = history_.record(answer);
+      answer.decision_sequence = Sequence(ordinal);
+      if (context.correlation != 0) history_.bind_correlation(context.correlation, ordinal);
+    };
     Status validated = validate_decision_request(request);
     if (!validated.is_ok()) {
       return validated;
@@ -549,8 +574,7 @@ Status CoordinatorService::plan_flow_group(const ServiceRequestContext& context,
                            "no durable definition exists for this identity; a decision requires a "
                            "registered collective",
                            request.instance.id);
-      const std::uint64_t ordinal = history_.record(decision);
-      static_cast<void>(ordinal);
+      conclude(decision);
       out = decision;
       return Status::ok();
     }
@@ -568,8 +592,7 @@ Status CoordinatorService::plan_flow_group(const ServiceRequestContext& context,
                            "the request names a generation that is not current; membership or semantics "
                            "changed and every earlier decision is stale",
                            request.instance.id);
-      const std::uint64_t ordinal = history_.record(decision);
-      static_cast<void>(ordinal);
+      conclude(decision);
       out = decision;
       return Status::ok();
     }
@@ -587,27 +610,27 @@ Status CoordinatorService::plan_flow_group(const ServiceRequestContext& context,
                            "the request names an attempt that is not the current attempt of this "
                            "generation; flow group authority cannot be reused across attempts",
                            request.instance.id);
-      const std::uint64_t ordinal = history_.record(decision);
-      static_cast<void>(ordinal);
+      conclude(decision);
       out = decision;
       return Status::ok();
     }
-    if (collective_state_is_terminal(record->state)) {
+    if (!record->accepts_new_authority()) {
       ++counters_.rejections;
+      ++counters_.rejections_stale;
       ++counters_.stale_completions_rejected;
       decision.instance = request.instance;
       decision.collective_class = record->definition.collective_class;
       decision.outcome = Outcome::kRejectedStale;
       decision.axis = AuthorityAxis::kLifecycle;
       decision.code = record->state == CollectiveState::kCancelled ? ErrorCode::kCompletionCancelled
-                                                                   : ErrorCode::kCompletionRetired;
+                      : collective_state_is_terminal(record->state) ? ErrorCode::kCompletionRetired
+                                                                    : ErrorCode::kStateNotLive;
       decision.decided_monotonic_ms = context.now_monotonic_ms;
       decision.reasons.add("collective_terminal",
                            std::string("the collective is ") + std::string(to_string(record->state)) +
-                               "; it cannot be restored by a later completion",
+                               "; no new authority is issued for it",
                            request.instance.id);
-      const std::uint64_t ordinal = history_.record(decision);
-      static_cast<void>(ordinal);
+      conclude(decision);
       out = decision;
       return Status::ok();
     }
@@ -634,6 +657,8 @@ Status CoordinatorService::plan_flow_group(const ServiceRequestContext& context,
         evaluated.axis = AuthorityAxis::kLifecycle;
         evaluated.code = advanced.code();
         evaluated.reasons.add("activation_failed", advanced.message(), request.instance.id);
+        ++counters_.rejections;
+        ++counters_.rejections_stale;
       } else {
         AdmissionResult admission = admission_.admit(evaluated, context.now_monotonic_ms);
         for (const Reason& reason : admission.reasons.reasons()) {
@@ -647,7 +672,8 @@ Status CoordinatorService::plan_flow_group(const ServiceRequestContext& context,
             // The permission stands; the release does not.  The outcome reports
             // the timing answer without pretending the decision was illegal.
             evaluated.pacing.release_after_monotonic_ms =
-                context.now_monotonic_ms + admission.wait_ms;
+                context.now_monotonic_ms +
+                std::min<std::uint64_t>(admission.wait_ms, 0xFFFFFFFFFFFFFFFFull - context.now_monotonic_ms);
             evaluated.outcome = Outcome::kRateLimited;
             evaluated.code = ErrorCode::kAdmissionRateLimited;
             ++counters_.rate_limited;
@@ -674,18 +700,12 @@ Status CoordinatorService::plan_flow_group(const ServiceRequestContext& context,
       if (evaluated.outcome == Outcome::kRejectedStale) {
         ++counters_.rejections_stale;
       }
-      if (evaluated.outcome == Outcome::kUnknownSemantics) {
-        ++counters_.rejections;
-      }
+
     } else if (outcome_requires_replan(evaluated.outcome)) {
       ++counters_.replans;
     }
 
-    ++counters_.decisions;
-    const std::uint64_t ordinal = history_.record(evaluated);
-    if (context.session.is_some() && context.correlation != 0) {
-      history_.bind_correlation(context.correlation, ordinal);
-    }
+    conclude(evaluated);
     decision = std::move(evaluated);
   }
   out = std::move(decision);
@@ -730,6 +750,9 @@ Status CoordinatorService::ingest_capacity(const ServiceRequestContext& context,
   if (evidence.generation.is_none()) {
     evidence.generation = mint_identity();
   }
+  // An observation cannot come from the future.  One that claims to would never
+  // grow old, so its age counts from the moment it arrived.
+  evidence.captured_monotonic_ms = std::min(evidence.captured_monotonic_ms, context.now_monotonic_ms);
   const InstallResult result = authority_.install_capacity(evidence);
   out_generation = authority_.capacity_generation();
   ++counters_.evidence_ingests;
@@ -738,6 +761,11 @@ Status CoordinatorService::ingest_capacity(const ServiceRequestContext& context,
       reasons.add("capacity_installed", "capacity observation installed for the current topology",
                   evidence.generation);
       return Status::ok();
+    case InstallResult::kRejectedSameGeneration:
+      reasons.add("capacity_generation_reused",
+                  "this generation is already installed; a second capacity observation under it could not be told apart",
+                  evidence.generation);
+      return Status(ErrorCode::kEnvelopeEpochStale, "capacity generation is already installed");
     case InstallResult::kRejectedOlderGeneration:
       reasons.add("capacity_generation_stale",
                   "a newer capacity observation is already installed; an older one is refused", evidence.generation);
@@ -766,6 +794,9 @@ Status CoordinatorService::ingest_congestion(const ServiceRequestContext& contex
   if (bound != evidence.valid_for_ms) {
     evidence.valid_for_ms = bound;
   }
+  // An observation cannot come from the future.  One that claims to would never
+  // grow old, so its age counts from the moment it arrived.
+  evidence.captured_monotonic_ms = std::min(evidence.captured_monotonic_ms, context.now_monotonic_ms);
   const InstallResult result = authority_.install_congestion(evidence);
   out_generation = authority_.congestion_generation();
   ++counters_.evidence_ingests;
@@ -774,6 +805,11 @@ Status CoordinatorService::ingest_congestion(const ServiceRequestContext& contex
       reasons.add("congestion_installed", "congestion observation installed for the current topology",
                   evidence.generation);
       return Status::ok();
+    case InstallResult::kRejectedSameGeneration:
+      reasons.add("congestion_generation_reused",
+                  "this generation is already installed; a second congestion observation under it could not be told apart",
+                  evidence.generation);
+      return Status(ErrorCode::kEnvelopeEpochStale, "congestion generation is already installed");
     case InstallResult::kRejectedOlderGeneration:
       reasons.add("congestion_generation_stale",
                   "a newer congestion observation is already installed; an older one is refused",
@@ -800,6 +836,9 @@ Status CoordinatorService::ingest_topology(const ServiceRequestContext& context,
   if (evidence.generation.is_none()) {
     evidence.generation = mint_identity();
   }
+  // An observation cannot come from the future.  One that claims to would never
+  // grow old, so its age counts from the moment it arrived.
+  evidence.captured_monotonic_ms = std::min(evidence.captured_monotonic_ms, context.now_monotonic_ms);
   const InstallResult result = authority_.install_topology(evidence);
   out_generation = authority_.topology_generation();
   ++counters_.evidence_ingests;
@@ -813,6 +852,11 @@ Status CoordinatorService::ingest_topology(const ServiceRequestContext& context,
                   evidence.generation);
       mark_durable_mutation();
       return Status::ok();
+    case InstallResult::kRejectedSameGeneration:
+      reasons.add("topology_generation_reused",
+                  "this generation is already installed; a second topology under it could not be told apart",
+                  evidence.generation);
+      return Status(ErrorCode::kEnvelopeEpochStale, "topology generation is already installed");
     case InstallResult::kRejectedOlderGeneration:
       reasons.add("topology_generation_stale",
                   "a newer topology is already installed; an older one is refused", evidence.generation);
@@ -1021,8 +1065,8 @@ Status CoordinatorService::configure_persistence(const std::string& path, std::u
   // Configuring persistence is not a durable mutation: nothing has changed yet, so
   // the coordinator does not write a snapshot until something does.  A restart
   // that loads a snapshot and then changes nothing therefore leaves the file
-  // exactly as it found it, which is what makes the file auditable.
-  persistence_dirty_ = false;
+  // exactly as it found it, which is what makes the file auditable.  A change
+  // made before this call is still pending and reaches the next flush.
   last_flush_monotonic_ms_ = now_monotonic_ms;
   return Status::ok();
 }
@@ -1037,7 +1081,9 @@ Status CoordinatorService::restore(const std::string& path, std::uint64_t now_mo
     return Status(ErrorCode::kPersistenceOpenFailed, "no snapshot file exists at the configured path");
   }
   if (disposition != LoadDisposition::kLoaded) {
-    return Status(ErrorCode::kPersistenceCorrupt,
+    return Status(disposition == LoadDisposition::kRejectedIo        ? ErrorCode::kPersistenceReadFailed
+                  : disposition == LoadDisposition::kRejectedVersion ? ErrorCode::kPersistenceVersionUnsupported
+                                                                     : ErrorCode::kPersistenceCorrupt,
                   diagnostic.empty() ? "snapshot rejected" : diagnostic);
   }
   std::lock_guard<std::mutex> guard(mutex_);
@@ -1063,6 +1109,7 @@ Status CoordinatorService::restore(const std::string& path, std::uint64_t now_mo
 }
 
 Status CoordinatorService::flush(std::uint64_t now_monotonic_ms) {
+  std::lock_guard<std::mutex> writing(flush_mutex_);
   SnapshotContents contents;
   std::string path;
   std::uint64_t captured_sequence = 0;
@@ -1112,6 +1159,7 @@ std::string CoordinatorService::persistence_path() const {
 }
 
 SnapshotContents CoordinatorService::snapshot_contents(std::uint64_t now_monotonic_ms) const {
+  std::lock_guard<std::mutex> guard(mutex_);
   SnapshotContents contents;
   contents.written_monotonic_ms = now_monotonic_ms;
   contents.authority = authority_.durable_snapshot();

@@ -53,10 +53,10 @@ struct TopologyLink {
   std::uint32_t lanes = 1;
   bool shared_oversubscribed = false;
 
-  friend bool operator==(const TopologyLink& a, const TopologyLink& b) {
-    return a.id == b.id && a.a == b.a && a.b == b.b && a.link_class == b.link_class &&
-           a.capacity_bps == b.capacity_bps && a.lanes == b.lanes &&
-           a.shared_oversubscribed == b.shared_oversubscribed;
+  friend bool operator==(const TopologyLink& left, const TopologyLink& right) {
+    return left.id == right.id && left.a == right.a && left.b == right.b &&
+           left.link_class == right.link_class && left.capacity_bps == right.capacity_bps &&
+           left.lanes == right.lanes && left.shared_oversubscribed == right.shared_oversubscribed;
   }
 };
 

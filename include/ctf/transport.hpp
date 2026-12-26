@@ -103,7 +103,6 @@ class Connection {
   std::uint64_t poll_interval_ms_ = kDefaultPollIntervalMs;
   Endpoint peer_{};
   Endpoint local_{};
-  bool owns_ = false;
 };
 
 // Callback interface implemented by the coordinator server.  Every method is
@@ -149,6 +148,7 @@ class Server {
  private:
   void accept_loop();
   void session_loop(std::shared_ptr<Connection> connection);
+  void reap_finished_workers();
 
   ServerConfig config_{};
   SessionHandler* handler_ = nullptr;
@@ -156,6 +156,7 @@ class Server {
   std::thread acceptor_;
   mutable std::mutex mutex_;
   std::vector<std::thread> workers_;
+  std::vector<std::thread::id> finished_;  // workers whose session has ended, not joined yet
   std::vector<std::shared_ptr<Connection>> live_;
   std::atomic<bool> running_{false};
   std::atomic<std::uint64_t> accepted_total_{0};

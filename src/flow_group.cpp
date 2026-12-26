@@ -154,6 +154,7 @@ Status validate_flow_group_plan(const FlowGroupPlan& plan, const std::vector<Par
   // the canonical construction still verifies ordering afterwards.
   std::unordered_set<std::uint64_t> seen;
   seen.reserve(plan.edges.size() * 2);
+  std::uint64_t total_bytes = 0;
   for (const FlowEdge& edge : plan.edges) {
     if (edge.source.is_none() || edge.destination.is_none()) {
       return Status(ErrorCode::kValidationEdgeUnset, "flow group plan contains an unset edge endpoint");
@@ -169,6 +170,10 @@ Status validate_flow_group_plan(const FlowGroupPlan& plan, const std::vector<Par
     if (edge.step_index.is_unset()) {
       return Status(ErrorCode::kValidationStepOutOfRange, "flow group plan contains an edge without a step");
     }
+    if (edge.logical_bytes > 0xFFFFFFFFFFFFFFFFull - total_bytes) {
+      return Status(ErrorCode::kDecodeArithmeticOverflow, "flow group plan states more bytes than can be counted");
+    }
+    total_bytes += edge.logical_bytes;
     std::uint64_t key = edge.step_index.value();
     key = mix(key, edge.source.high());
     key = mix(key, edge.source.low());
@@ -186,8 +191,9 @@ std::uint64_t flow_group_content_digest(const FlowGroupPlan& plan) noexcept {
   std::uint64_t state = 0x243F6A8885A308D3ull;
   state = mix_identity(state, plan.instance.id);
   state = mix_identity(state, plan.instance.generation);
+  // The attempt identity names the attempt.  Its sequence number is what the
+  // requester happened to state and takes no part in the identity of the group.
   state = mix_identity(state, plan.instance.attempt);
-  state = mix(state, plan.instance.attempt_sequence.value());
   state = mix(state, static_cast<std::uint64_t>(plan.collective_class));
   state = mix(state, static_cast<std::uint64_t>(plan.pattern));
   state = mix(state, static_cast<std::uint64_t>(plan.direction));

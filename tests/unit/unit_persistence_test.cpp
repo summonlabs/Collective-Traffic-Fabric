@@ -244,7 +244,7 @@ CTF_TEST("persistence", "oversized_payload_is_refused_before_allocation") {
   bytes[3] = 0x43;
   bytes[4] = 1;
   // payload_bytes = huge
-  for (int index = 0; index < 8; ++index) bytes[8 + index] = 0xFF;
+  for (std::size_t index = 0; index < 8; ++index) bytes[8 + index] = 0xFF;
   SnapshotContents decoded;
   const Status status = decode_snapshot(bytes, decoded);
   CTF_CHECK(!status.is_ok());

@@ -312,14 +312,14 @@ Status encode_hello(const HelloPayload& value, std::vector<std::uint8_t>& out) {
 
 Status decode_hello(const std::vector<std::uint8_t>& in, HelloPayload& out) {
   HelloPayload value;
-  Status status = decode_one(in, value, [](Reader& reader, HelloPayload& target) {
+  Status decoded = decode_one(in, value, [](Reader& reader, HelloPayload& target) {
     Status status = reader.string(target.client_label, limits::kLabelBytesMax);
     if (!status.is_ok()) return status;
     status = reader.string(target.client_version, limits::kLabelBytesMax);
     if (!status.is_ok()) return status;
     return reader.u64(target.client_boot_monotonic_ms);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -341,7 +341,7 @@ Status encode_hello_ack(const HelloAckPayload& value, std::vector<std::uint8_t>&
 
 Status decode_hello_ack(const std::vector<std::uint8_t>& in, HelloAckPayload& out) {
   HelloAckPayload value;
-  Status status = decode_one(in, value, [](Reader& reader, HelloAckPayload& target) {
+  Status decoded = decode_one(in, value, [](Reader& reader, HelloAckPayload& target) {
     Status status = reader.identity(target.session);
     if (!status.is_ok()) return status;
     status = reader.identity(target.incarnation);
@@ -363,7 +363,7 @@ Status decode_hello_ack(const std::vector<std::uint8_t>& in, HelloAckPayload& ou
     }
     return reader.string(target.coordinator_label, limits::kLabelBytesMax);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -381,7 +381,7 @@ Status encode_heartbeat(const HeartbeatPayload& value, std::vector<std::uint8_t>
 
 Status decode_heartbeat(const std::vector<std::uint8_t>& in, HeartbeatPayload& out) {
   HeartbeatPayload value;
-  Status status = decode_one(in, value, [](Reader& reader, HeartbeatPayload& target) {
+  Status decoded = decode_one(in, value, [](Reader& reader, HeartbeatPayload& target) {
     Status status = reader.identity(target.participant);
     if (!status.is_ok()) return status;
     status = reader.identity(target.incarnation);
@@ -397,7 +397,7 @@ Status decode_heartbeat(const std::vector<std::uint8_t>& in, HeartbeatPayload& o
     if (!status.is_ok()) return status;
     return reader.u64(target.client_clock_ms);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -417,7 +417,7 @@ Status encode_heartbeat_ack(const HeartbeatAckPayload& value, std::vector<std::u
 
 Status decode_heartbeat_ack(const std::vector<std::uint8_t>& in, HeartbeatAckPayload& out) {
   HeartbeatAckPayload value;
-  const Status status = decode_one(in, value, [](Reader& reader, HeartbeatAckPayload& target) {
+  const Status decoded = decode_one(in, value, [](Reader& reader, HeartbeatAckPayload& target) {
     Status status = reader.identity(target.participant);
     if (!status.is_ok()) return status;
     status = reader.identity(target.incarnation);
@@ -435,7 +435,7 @@ Status decode_heartbeat_ack(const std::vector<std::uint8_t>& in, HeartbeatAckPay
     if (!status.is_ok()) return status;
     return decode_reason_chain(reader, target.reasons);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -450,10 +450,10 @@ Status encode_register_collective(const RegisterCollectivePayload& value, std::v
 
 Status decode_register_collective(const std::vector<std::uint8_t>& in, RegisterCollectivePayload& out) {
   RegisterCollectivePayload value;
-  Status status = decode_one(in, value, [](Reader& reader, RegisterCollectivePayload& target) {
+  Status decoded = decode_one(in, value, [](Reader& reader, RegisterCollectivePayload& target) {
     return decode_definition(reader, target.definition);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   CollectiveDefinition definition = value.definition;
   canonicalize_participants(definition.participants);
   std::sort(definition.phases.begin(), definition.phases.end(),
@@ -495,7 +495,7 @@ Status encode_register_ack(const RegisterAckPayload& value, std::vector<std::uin
 
 Status decode_register_ack(const std::vector<std::uint8_t>& in, RegisterAckPayload& out) {
   RegisterAckPayload value;
-  Status status = decode_one(in, value, [](Reader& reader, RegisterAckPayload& target) {
+  Status decoded = decode_one(in, value, [](Reader& reader, RegisterAckPayload& target) {
     Status status = reader.identity(target.id);
     if (!status.is_ok()) return status;
     status = reader.identity(target.generation);
@@ -508,7 +508,7 @@ Status decode_register_ack(const std::vector<std::uint8_t>& in, RegisterAckPaylo
     target.registration_sequence = Sequence(sequence);
     return decode_reason_chain(reader, target.reasons);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -525,7 +525,7 @@ Status encode_begin_attempt(const BeginAttemptPayload& value, std::vector<std::u
 
 Status decode_begin_attempt(const std::vector<std::uint8_t>& in, BeginAttemptPayload& out) {
   BeginAttemptPayload value;
-  Status status = decode_one(in, value, [](Reader& reader, BeginAttemptPayload& target) {
+  Status decoded = decode_one(in, value, [](Reader& reader, BeginAttemptPayload& target) {
     Status status = reader.identity(target.id);
     if (!status.is_ok()) return status;
     status = reader.identity(target.generation);
@@ -534,7 +534,7 @@ Status decode_begin_attempt(const std::vector<std::uint8_t>& in, BeginAttemptPay
     if (!status.is_ok()) return status;
     return reader.u64(target.transfer_bytes);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -553,7 +553,7 @@ Status encode_attempt_ack(const AttemptAckPayload& value, std::vector<std::uint8
 
 Status decode_attempt_ack(const std::vector<std::uint8_t>& in, AttemptAckPayload& out) {
   AttemptAckPayload value;
-  Status status = decode_one(in, value, [](Reader& reader, AttemptAckPayload& target) {
+  Status decoded = decode_one(in, value, [](Reader& reader, AttemptAckPayload& target) {
     Status status = reader.identity(target.id);
     if (!status.is_ok()) return status;
     status = reader.identity(target.attempt);
@@ -569,7 +569,7 @@ Status decode_attempt_ack(const std::vector<std::uint8_t>& in, AttemptAckPayload
     target.state = static_cast<CollectiveState>(raw);
     return decode_reason_chain(reader, target.reasons);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -584,10 +584,10 @@ Status encode_plan_flow_group(const PlanFlowGroupPayload& value, std::vector<std
 
 Status decode_plan_flow_group(const std::vector<std::uint8_t>& in, PlanFlowGroupPayload& out) {
   PlanFlowGroupPayload value;
-  Status status = decode_one(in, value, [](Reader& reader, PlanFlowGroupPayload& target) {
+  Status decoded = decode_one(in, value, [](Reader& reader, PlanFlowGroupPayload& target) {
     return decode_decision_request(reader, target.request);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -602,10 +602,10 @@ Status encode_decision(const DecisionPayload& value, std::vector<std::uint8_t>& 
 
 Status decode_decision(const std::vector<std::uint8_t>& in, DecisionPayload& out) {
   DecisionPayload value;
-  Status status = decode_one(in, value, [](Reader& reader, DecisionPayload& target) {
+  Status decoded = decode_one(in, value, [](Reader& reader, DecisionPayload& target) {
     return decode_decision_record(reader, target.decision);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -622,7 +622,7 @@ Status encode_lifecycle(const LifecyclePayload& value, std::vector<std::uint8_t>
 
 Status decode_lifecycle(const std::vector<std::uint8_t>& in, LifecyclePayload& out) {
   LifecyclePayload value;
-  Status status = decode_one(in, value, [](Reader& reader, LifecyclePayload& target) {
+  Status decoded = decode_one(in, value, [](Reader& reader, LifecyclePayload& target) {
     Status status = reader.identity(target.id);
     if (!status.is_ok()) return status;
     status = reader.identity(target.generation);
@@ -631,7 +631,7 @@ Status decode_lifecycle(const std::vector<std::uint8_t>& in, LifecyclePayload& o
     if (!status.is_ok()) return status;
     return reader.string(target.reason, limits::kReasonDetailBytesMax);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -648,7 +648,7 @@ Status encode_lifecycle_ack(const LifecycleAckPayload& value, std::vector<std::u
 
 Status decode_lifecycle_ack(const std::vector<std::uint8_t>& in, LifecycleAckPayload& out) {
   LifecycleAckPayload value;
-  Status status = decode_one(in, value, [](Reader& reader, LifecycleAckPayload& target) {
+  Status decoded = decode_one(in, value, [](Reader& reader, LifecycleAckPayload& target) {
     Status status = reader.identity(target.id);
     if (!status.is_ok()) return status;
     std::uint8_t raw = 0;
@@ -660,7 +660,7 @@ Status decode_lifecycle_ack(const std::vector<std::uint8_t>& in, LifecycleAckPay
     target.state = static_cast<CollectiveState>(raw);
     return decode_reason_chain(reader, target.reasons);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -693,7 +693,7 @@ Status encode_evidence(const EvidencePayload& value, std::vector<std::uint8_t>& 
 
 Status decode_evidence(const std::vector<std::uint8_t>& in, EvidencePayload& out) {
   EvidencePayload value;
-  Status status = decode_one(in, value, [](Reader& reader, EvidencePayload& target) {
+  Status decoded = decode_one(in, value, [](Reader& reader, EvidencePayload& target) {
     std::uint8_t raw = 0;
     Status status = reader.u8(raw);
     if (!status.is_ok()) return status;
@@ -715,7 +715,7 @@ Status decode_evidence(const std::vector<std::uint8_t>& in, EvidencePayload& out
         return Status(ErrorCode::kDecodeInvalidTag, "evidence payload states no evidence kind");
     }
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -733,7 +733,7 @@ Status encode_evidence_ack(const EvidenceAckPayload& value, std::vector<std::uin
 
 Status decode_evidence_ack(const std::vector<std::uint8_t>& in, EvidenceAckPayload& out) {
   EvidenceAckPayload value;
-  Status status = decode_one(in, value, [](Reader& reader, EvidenceAckPayload& target) {
+  Status decoded = decode_one(in, value, [](Reader& reader, EvidenceAckPayload& target) {
     std::uint8_t raw = 0;
     Status status = reader.u8(raw);
     if (!status.is_ok()) return status;
@@ -747,7 +747,7 @@ Status decode_evidence_ack(const std::vector<std::uint8_t>& in, EvidenceAckPaylo
     if (!status.is_ok()) return status;
     return decode_reason_chain(reader, target.reasons);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -764,7 +764,7 @@ Status encode_inspect_request(const InspectRequestPayload& value, std::vector<st
 
 Status decode_inspect_request(const std::vector<std::uint8_t>& in, InspectRequestPayload& out) {
   InspectRequestPayload value;
-  Status status = decode_one(in, value, [](Reader& reader, InspectRequestPayload& target) {
+  Status decoded = decode_one(in, value, [](Reader& reader, InspectRequestPayload& target) {
     Status status = reader.u8(target.subject);
     if (!status.is_ok()) return status;
     status = reader.identity(target.id);
@@ -778,7 +778,7 @@ Status decode_inspect_request(const std::vector<std::uint8_t>& in, InspectReques
     }
     return Status::ok();
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -794,14 +794,14 @@ Status encode_inspect_response(const InspectResponsePayload& value, std::vector<
 
 Status decode_inspect_response(const std::vector<std::uint8_t>& in, InspectResponsePayload& out) {
   InspectResponsePayload value;
-  Status status = decode_one(in, value, [](Reader& reader, InspectResponsePayload& target) {
+  Status decoded = decode_one(in, value, [](Reader& reader, InspectResponsePayload& target) {
     Status status = reader.u8(target.subject);
     if (!status.is_ok()) return status;
     status = reader.string(target.body, limits::kFramePayloadMaxBytes);
     if (!status.is_ok()) return status;
     return reader.boolean(target.truncated);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -818,7 +818,7 @@ Status encode_explain_request(const ExplainRequestPayload& value, std::vector<st
 
 Status decode_explain_request(const std::vector<std::uint8_t>& in, ExplainRequestPayload& out) {
   ExplainRequestPayload value;
-  Status status = decode_one(in, value, [](Reader& reader, ExplainRequestPayload& target) {
+  Status decoded = decode_one(in, value, [](Reader& reader, ExplainRequestPayload& target) {
     Status status = reader.identity(target.id);
     if (!status.is_ok()) return status;
     status = reader.identity(target.attempt);
@@ -827,7 +827,7 @@ Status decode_explain_request(const std::vector<std::uint8_t>& in, ExplainReques
     if (!status.is_ok()) return status;
     return reader.boolean(target.has_correlation);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -844,14 +844,14 @@ Status encode_explain_response(const ExplainResponsePayload& value, std::vector<
 
 Status decode_explain_response(const std::vector<std::uint8_t>& in, ExplainResponsePayload& out) {
   ExplainResponsePayload value;
-  Status status = decode_one(in, value, [](Reader& reader, ExplainResponsePayload& target) {
+  Status decoded = decode_one(in, value, [](Reader& reader, ExplainResponsePayload& target) {
     Status status = reader.boolean(target.found);
     if (!status.is_ok()) return status;
     status = decode_decision_record(reader, target.decision);
     if (!status.is_ok()) return status;
     return reader.string(target.explanation, limits::kFramePayloadMaxBytes);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -866,10 +866,10 @@ Status encode_install_policy(const InstallPolicyPayload& value, std::vector<std:
 
 Status decode_install_policy(const std::vector<std::uint8_t>& in, InstallPolicyPayload& out) {
   InstallPolicyPayload value;
-  const Status status = decode_one(in, value, [](Reader& reader, InstallPolicyPayload& target) {
+  const Status decoded = decode_one(in, value, [](Reader& reader, InstallPolicyPayload& target) {
     return decode_traffic_policy(reader, target.policy);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -886,14 +886,14 @@ Status encode_install_policy_ack(const InstallPolicyAckPayload& value, std::vect
 
 Status decode_install_policy_ack(const std::vector<std::uint8_t>& in, InstallPolicyAckPayload& out) {
   InstallPolicyAckPayload value;
-  const Status status = decode_one(in, value, [](Reader& reader, InstallPolicyAckPayload& target) {
+  const Status decoded = decode_one(in, value, [](Reader& reader, InstallPolicyAckPayload& target) {
     Status status = reader.identity(target.generation);
     if (!status.is_ok()) return status;
     status = reader.u8(target.result);
     if (!status.is_ok()) return status;
     return decode_reason_chain(reader, target.reasons);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }
@@ -910,7 +910,7 @@ Status encode_error(const ErrorPayload& value, std::vector<std::uint8_t>& out) {
 
 Status decode_error(const std::vector<std::uint8_t>& in, ErrorPayload& out) {
   ErrorPayload value;
-  Status status = decode_one(in, value, [](Reader& reader, ErrorPayload& target) {
+  Status decoded = decode_one(in, value, [](Reader& reader, ErrorPayload& target) {
     std::uint32_t code = 0;
     Status status = reader.u32(code);
     if (!status.is_ok()) return status;
@@ -922,7 +922,7 @@ Status decode_error(const std::vector<std::uint8_t>& in, ErrorPayload& out) {
     if (!status.is_ok()) return status;
     return decode_reason_chain(reader, target.reasons);
   });
-  if (!status.is_ok()) return status;
+  if (!decoded.is_ok()) return decoded;
   out = std::move(value);
   return Status::ok();
 }

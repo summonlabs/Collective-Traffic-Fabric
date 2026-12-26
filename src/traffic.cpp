@@ -170,6 +170,11 @@ Status TrafficPolicy::validate() const {
   if (collective_policies.size() > 16) {
     return Status(ErrorCode::kValidationPolicyMissing, "traffic policy has too many collective policies");
   }
+  for (std::size_t index = 0; index < collective_policies.size(); ++index) {
+    if (find_collective(collective_policies[index].collective_class) != &collective_policies[index]) {
+      return Status(ErrorCode::kDecodeDuplicateEntry, "duplicate collective class policy");
+    }
+  }
   return Status::ok();
 }
 
@@ -292,7 +297,11 @@ Status TokenBucket::refill(TokenBucketState& state, std::uint64_t clock_now_ms, 
     if (gained / elapsed_ms != quotient) {
       gained = burst_bytes;  // saturate: the elapsed interval refills the bucket
     } else {
-      gained += (remainder * elapsed_ms) / 1000u;
+      // The part of a byte that is earned but not yet whole is carried over, so
+      // the rate holds however often the bucket is asked.
+      const std::uint64_t fraction = remainder * elapsed_ms + state.carried_per_mille;
+      gained += fraction / 1000u;
+      state.carried_per_mille = fraction % 1000u;
       if (gained < quotient * elapsed_ms) gained = burst_bytes;
     }
     const std::uint64_t capped = gained > burst_bytes ? burst_bytes : gained;
@@ -300,7 +309,10 @@ Status TokenBucket::refill(TokenBucketState& state, std::uint64_t clock_now_ms, 
     state.tokens += capped > headroom ? headroom : capped;
     state.last_refill_monotonic_ms = clock_now_ms;
   }
-  if (state.tokens > burst_bytes) state.tokens = burst_bytes;
+  if (state.tokens >= burst_bytes) {
+    state.tokens = burst_bytes;
+    state.carried_per_mille = 0;
+  }
   return Status::ok();
 }
 
@@ -324,8 +336,16 @@ std::uint64_t TokenBucket::delay_until_available_ms(const TokenBucketState& stat
   if (bytes <= state.tokens) return 0;
   const std::uint64_t deficit = bytes - state.tokens;
   // Ceiling division; a zero result is promoted to 1ms so callers never spin.
-  const std::uint64_t milliseconds =
-      (deficit * 1000ull + state.rate_bps - 1ull) / state.rate_bps;
+  // Whole seconds and the rest are taken separately, so no volume can overflow
+  // the product and come out as a short wait.
+  constexpr std::uint64_t kLongest = 0xFFFFFFFFFFFFFFFFull;
+  const std::uint64_t seconds = deficit / state.rate_bps;
+  const std::uint64_t rest = deficit % state.rate_bps;
+  if (seconds >= kLongest / 1000ull - 1ull) return kLongest;
+  const std::uint64_t part = rest <= (kLongest - state.rate_bps) / 1000ull
+                                 ? (rest * 1000ull + state.rate_bps - 1ull) / state.rate_bps
+                                 : rest / (state.rate_bps / 1000ull) + 1ull;
+  const std::uint64_t milliseconds = seconds * 1000ull + part;
   return milliseconds == 0 ? 1 : milliseconds;
 }
 

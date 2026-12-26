@@ -69,3 +69,14 @@ ctf_add_suite(ctf_integration_lifecycle integration/integration_lifecycle_test.c
 ctf_add_suite(ctf_persistence_restart persistence/persistence_restart_test.cpp)
 ctf_add_suite(ctf_multiprocess_fabric multiprocess/multiprocess_fabric_test.cpp)
 ctf_add_suite(ctf_scale_fabric scale/scale_fabric_test.cpp)
+
+# Contract suites: one case for each documented promise that was once broken.
+foreach(ctf_part authority decision storage transport tool)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/contract/contract_${ctf_part}_test.cpp")
+    ctf_add_suite(ctf_contract_${ctf_part} contract/contract_${ctf_part}_test.cpp)
+    if(TARGET ctfctl)
+      add_dependencies(ctf_contract_${ctf_part} ctfctl)
+      target_compile_definitions(ctf_contract_${ctf_part} PRIVATE CTF_TEST_TOOL_PATH="$<TARGET_FILE:ctfctl>")
+    endif()
+  endif()
+endforeach()

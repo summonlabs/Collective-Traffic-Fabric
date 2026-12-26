@@ -220,8 +220,8 @@ version-incompatible or impossible state is rejected **without partial applicati
   strictly increasing frame sequence. A frame that does not advance the sequence is refused as a
   replay.
 * Frames are integrity checked: a 44-byte header (magic, sizes, kind, flags, protocol version,
-  payload length, payload CRC-32, header CRC-32, reserved, session identity) plus a 40-byte
-  envelope (incarnation, epoch, frame sequence). Payloads are decoded with a strict canonical
+  payload length, payload CRC-32, header CRC-32, reserved, session identity) plus a 48-byte
+  envelope (incarnation, epoch, frame sequence, correlation). Payloads are decoded with a strict canonical
   codec: bounded counts, bounded strings, no trailing bytes, no non-minimal encodings.
 * A participant identity is bound to the session that published it, so a peer cannot heartbeat on
   behalf of another session.
@@ -361,6 +361,7 @@ deterministic refusals with their full reason chains.
 | `ctf_persistence_restart` | restart, epoch advance, no resurrection of dynamic evidence, corrupt snapshot handling |
 | `ctf_multiprocess_fabric` | independent OS processes: multi-publisher registration, process kill fencing, coordinator restart |
 | `ctf_scale_fabric` | thousands of collectives, thousands of edges, bounded history, linear-cost evidence |
+| `ctf_contract_*` | one case for each promise of this document that was once broken: authority, decision, storage, transport, tool |
 
 Randomized suites print their seed and honour `CTF_TEST_SEED` for exact reproduction. No suite
 sets a timeout: a hanging test is a defect to diagnose, not something to skip.

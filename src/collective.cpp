@@ -168,7 +168,6 @@ bool collective_state_accepts_new_authority(CollectiveState value) noexcept {
     case CollectiveState::kRegistered:
     case CollectiveState::kPlanning:
     case CollectiveState::kActive:
-    case CollectiveState::kDraining:
       return true;
     default:
       return false;

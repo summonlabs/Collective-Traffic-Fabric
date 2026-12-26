@@ -7,6 +7,9 @@
 namespace ctf {
 namespace {
 
+// Superseded attempts remembered for one collective.
+constexpr std::size_t kEndedAttemptsMax = 64;
+
 // A definition is "the same" when every durable field that determines traffic
 // treatment agrees.  The generation is deliberately excluded: it is assigned by
 // the catalog, not supplied by the caller.
@@ -102,9 +105,11 @@ std::string_view to_string(RegistrationResult value) noexcept {
 CollectiveCatalog::CollectiveCatalog(std::uint32_t capacity)
     : capacity_(capacity == 0 ? 1 : capacity) {}
 
-RegistrationOutcome CollectiveCatalog::register_definition(const CollectiveDefinition& definition,
+RegistrationOutcome CollectiveCatalog::register_definition(const CollectiveDefinition& submitted,
                                                            std::uint64_t now_monotonic_ms) {
   RegistrationOutcome outcome;
+  CollectiveDefinition definition = submitted;
+  std::sort(definition.participants.begin(), definition.participants.end());
   Status status = validate_definition(definition);
   if (!status.is_ok()) {
     outcome.result = RegistrationResult::kRejectedInvalid;
@@ -143,6 +148,7 @@ RegistrationOutcome CollectiveCatalog::register_definition(const CollectiveDefin
     outcome.result = RegistrationResult::kRegistered;
     outcome.generation = generation;
     outcome.created = true;
+    outcome.registration_sequence = record.registration_sequence;
     outcome.reasons.add("registered", "new durable collective definition stored", definition.id);
     records_.emplace(definition.id, std::move(record));
     return outcome;
@@ -162,6 +168,7 @@ RegistrationOutcome CollectiveCatalog::register_definition(const CollectiveDefin
     outcome.result = RegistrationResult::kUnchanged;
     outcome.generation = record.definition.generation;
     outcome.attempt = record.current_attempt;
+    outcome.registration_sequence = record.registration_sequence;
     outcome.reasons.add("unchanged", "re-registration matched the stored definition exactly", definition.id);
     return outcome;
   }
@@ -180,11 +187,14 @@ RegistrationOutcome CollectiveCatalog::register_definition(const CollectiveDefin
   record.last_mutation_sequence = mutation_sequence_;
   record.last_mutated_monotonic_ms = now_monotonic_ms;
   record.current_attempt = CollectiveAttemptId{};
+  record.attempt_transfer_bytes = 0;
+  ended_attempts_.erase(definition.id);
   record.attempt_sequence = Sequence{};
   ++record.generation_ancestry_depth;
   outcome.result = RegistrationResult::kGenerationAdvanced;
   outcome.generation = generation;
   outcome.advanced = true;
+  outcome.registration_sequence = record.registration_sequence;
   outcome.reasons.add("generation_advanced",
                       "definition changed; a new generation was minted and previous decisions are stale",
                       definition.id);
@@ -208,6 +218,15 @@ Status CollectiveCatalog::begin_attempt(CollectiveId id, CollectiveAttemptId att
   }
   if (record.current_attempt == attempt) {
     return Status(ErrorCode::kCompletionDuplicate, "attempt identity is already current");
+  }
+  std::vector<CollectiveAttemptId>& ended = ended_attempts_[id];
+  if (std::find(ended.begin(), ended.end(), attempt) != ended.end()) {
+    return Status(ErrorCode::kStateAttemptRegression,
+                  "attempt identity was superseded; it never becomes current again");
+  }
+  if (record.current_attempt.is_some()) {
+    ended.push_back(record.current_attempt);
+    if (ended.size() > kEndedAttemptsMax) ended.erase(ended.begin());
   }
   out_previous = record.current_attempt;
   record.current_attempt = attempt;
@@ -265,7 +284,7 @@ std::vector<CollectiveId> CollectiveCatalog::ids(std::size_t offset, std::size_t
   std::sort(all.begin(), all.end());
   std::vector<CollectiveId> page;
   if (offset >= all.size() || limit == 0) return page;
-  const std::size_t end = std::min(all.size(), offset + limit);
+  const std::size_t end = offset + std::min(all.size() - offset, limit);
   page.reserve(end - offset);
   for (std::size_t index = offset; index < end; ++index) page.push_back(all[index]);
   return page;
@@ -299,6 +318,7 @@ Status CollectiveCatalog::load(const std::vector<CollectiveRecord>& records, std
     highest = Sequence(std::max(highest.value(), record.last_mutation_sequence.value()));
   }
   records_ = std::move(staged);
+  ended_attempts_.clear();
   mutation_sequence_ = highest;
   static_cast<void>(now_monotonic_ms);
   return Status::ok();
@@ -316,6 +336,7 @@ std::vector<CollectiveRecord> CollectiveCatalog::export_all() const {
 
 void CollectiveCatalog::clear() {
   records_.clear();
+  ended_attempts_.clear();
   mutation_sequence_ = Sequence{};
 }
 

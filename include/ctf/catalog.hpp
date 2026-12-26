@@ -61,6 +61,7 @@ struct RegistrationOutcome {
   ReasonChain reasons{};
   bool created = false;
   bool advanced = false;
+  Sequence registration_sequence{};  // of the definition now in force
 };
 
 // Bounded, lock free (single threaded by contract) catalog.  All mutation is
@@ -106,6 +107,9 @@ class CollectiveCatalog {
 
  private:
   IdentityMap<CollectiveRecord> records_;
+  // Attempts that were superseded, oldest first and bounded per collective: an
+  // attempt that has ended never becomes current again.
+  IdentityMap<std::vector<CollectiveAttemptId>> ended_attempts_;
   std::uint32_t capacity_;
   Sequence mutation_sequence_{};
 };

@@ -14,6 +14,7 @@
 #else
 #include <arpa/inet.h>
 #include <errno.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -94,6 +95,12 @@ void shutdown_native(NativeSocket socket) noexcept {
 
 bool wait_ready(NativeSocket socket, bool for_read, std::uint64_t timeout_ms) {
   if (socket == kInvalidSocket) return false;
+#if !defined(_WIN32)
+  pollfd entry{};
+  entry.fd = socket;
+  entry.events = for_read ? POLLIN : POLLOUT;
+  return ::poll(&entry, 1, static_cast<int>(std::min<std::uint64_t>(timeout_ms, 1u << 30))) > 0;
+#else
   fd_set set;
   FD_ZERO(&set);
   FD_SET(socket, &set);
@@ -103,6 +110,7 @@ bool wait_ready(NativeSocket socket, bool for_read, std::uint64_t timeout_ms) {
   const int result = ::select(static_cast<int>(socket) + 1, for_read ? &set : nullptr,
                               for_read ? nullptr : &set, nullptr, &timeout);
   return result > 0;
+#endif
 }
 
 Status last_socket_error(const char* what) {
@@ -114,13 +122,6 @@ Status last_socket_error(const char* what) {
   return Status(ErrorCode::kTransportReceiveFailed,
                 std::string(what) + " failed with errno " + std::to_string(errno));
 #endif
-}
-
-std::string format_endpoint(const sockaddr_in& address) {
-  char buffer[32] = {};
-  const char* text = ::inet_ntop(AF_INET, &address.sin_addr, buffer, sizeof(buffer));
-  std::string host = text != nullptr ? std::string(text) : std::string("?");
-  return host + ":" + std::to_string(static_cast<unsigned>(ntohs(address.sin_port)));
 }
 
 bool fill_sockaddr(const Endpoint& endpoint, sockaddr_in& out) {
@@ -137,7 +138,7 @@ bool fill_sockaddr(const Endpoint& endpoint, sockaddr_in& out) {
 void configure_socket(NativeSocket socket) {
   int one = 1;
   ::setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
-#if !defined(_WIN32)
+#if defined(SO_NOSIGPIPE)
   ::setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, reinterpret_cast<const char*>(&one), sizeof(one));
 #endif
 }
@@ -231,7 +232,11 @@ void Connection::release_for_teardown() const noexcept {
   // leave it asleep until the TCP keepalive fires.  Closing while a read is
   // pending is defined to abort that read, and the Connection object stays alive
   // because its owner holds a shared_ptr until its thread has finished, so no
-  // other thread can observe a reused descriptor here.
+  // other thread can observe a reused descriptor here.  POSIX releases the
+  // thread only when the connection is shut down first.
+#if !defined(_WIN32)
+  shutdown_native(handle);
+#endif
   close_native(handle);
 }
 
@@ -286,8 +291,14 @@ Status Connection::send_raw(const std::uint8_t* data, std::size_t size) const {
 #if defined(_WIN32)
     const int written = ::send(handle, reinterpret_cast<const char*>(data + sent), chunk, 0);
 #else
+#if defined(MSG_NOSIGNAL)
+    constexpr int kSendFlags = MSG_NOSIGNAL;  // a peer that left is an error here, not a signal
+#else
+    constexpr int kSendFlags = 0;
+#endif
     const int written = static_cast<int>(
-        ::send(handle, reinterpret_cast<const char*>(data + sent), static_cast<std::size_t>(chunk), 0));
+        ::send(handle, reinterpret_cast<const char*>(data + sent), static_cast<std::size_t>(chunk), kSendFlags));
+    if (written < 0 && errno == EINTR) continue;
 #endif
     if (written <= 0) {
       return last_socket_error("send");
@@ -330,6 +341,9 @@ Status Connection::receive_raw(std::uint8_t* data, std::size_t capacity, std::si
   const int got = ::recv(handle, reinterpret_cast<char*>(data), static_cast<int>(capacity), 0);
 #else
   const int got = static_cast<int>(::recv(handle, reinterpret_cast<char*>(data), capacity, 0));
+  if (got < 0 && errno == EINTR) {
+    return Status(ErrorCode::kTransportTimeout, "the read was interrupted before anything arrived");
+  }
 #endif
   if (got == 0) {
     return Status(ErrorCode::kTransportClosed, "peer closed the connection");
@@ -455,10 +469,15 @@ Status Server::listen(const ServerConfig& config, SessionHandler& handler) {
   if (socket == kInvalidSocket) {
     return Status(ErrorCode::kTransportSocketFailed, "cannot create a listening socket");
   }
+#if !defined(_WIN32)
+  // Lets a restarted coordinator take over the port of the one before it.  On
+  // Windows that needs no option, and this one would let a second coordinator
+  // listen on a port that is still being served.
   if (config_.reuse_address) {
     int one = 1;
     ::setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
   }
+#endif
   if (::bind(socket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
     close_native(socket);
     return Status(ErrorCode::kTransportBindFailed,
@@ -474,6 +493,7 @@ Status Server::listen(const ServerConfig& config, SessionHandler& handler) {
     listener_->handle = socket;
     live_.clear();
     workers_.clear();
+    finished_.clear();
   }
   accepted_total_.store(0, std::memory_order_relaxed);
   rejected_total_.store(0, std::memory_order_relaxed);
@@ -517,7 +537,7 @@ void Server::accept_loop() {
       continue;
     }
     configure_socket(accepted);
-
+    reap_finished_workers();
     {
       std::lock_guard<std::mutex> guard(mutex_);
       if (!running_.load(std::memory_order_acquire)) {
@@ -584,6 +604,25 @@ void Server::session_loop(std::shared_ptr<Connection> connection) {
                                return candidate == connection;
                              }),
               live_.end());
+  finished_.push_back(std::this_thread::get_id());
+}
+
+// Joins the workers whose sessions have ended.  Without this every connection
+// ever served would keep a thread until the server stops.
+void Server::reap_finished_workers() {
+  std::vector<std::thread> done;
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    for (const std::thread::id& id : finished_) {
+      const auto worker = std::find_if(workers_.begin(), workers_.end(),
+                                       [&id](const std::thread& candidate) { return candidate.get_id() == id; });
+      if (worker == workers_.end()) continue;
+      done.push_back(std::move(*worker));
+      workers_.erase(worker);
+    }
+    finished_.clear();
+  }
+  for (std::thread& worker : done) worker.join();
 }
 
 void Server::shutdown() {
@@ -600,9 +639,15 @@ void Server::shutdown() {
   {
     std::lock_guard<std::mutex> guard(mutex_);
     if (listener_ && listener_->handle != kInvalidSocket) {
+#if defined(_WIN32)
       // Closing the listening socket is what unblocks accept().
       close_native(listener_->handle);
       listener_->handle = kInvalidSocket;
+#else
+      // Here shutting it down is what unblocks accept(); the descriptor stays
+      // open until the acceptor has left, so its number cannot be reused.
+      ::shutdown(listener_->handle, SHUT_RDWR);
+#endif
     }
     for (const std::shared_ptr<Connection>& connection : live_) {
       // Release, do not merely shut down.  The session thread may already be
@@ -618,6 +663,15 @@ void Server::shutdown() {
   if (acceptor_.joinable()) {
     acceptor_.join();
   }
+#if !defined(_WIN32)
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (listener_) {
+      close_native(listener_->handle);
+      listener_->handle = kInvalidSocket;
+    }
+  }
+#endif
   std::vector<std::thread> workers;
   {
     std::lock_guard<std::mutex> guard(mutex_);

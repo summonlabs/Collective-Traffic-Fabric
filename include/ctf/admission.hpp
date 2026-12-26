@@ -56,6 +56,10 @@ class AdmissionController {
   [[nodiscard]] AdmissionResult peek(const DecisionRecord& decision, std::uint64_t now_monotonic_ms) const;
 
   void forget(FlowGroupId group);
+
+  // Releases every bucket of a collective whose attempt or lifecycle ended: its
+  // flow groups are never admitted again, and their entries would fill the table.
+  void forget_collective(CollectiveId collective);
   void clear();
   [[nodiscard]] std::size_t size() const;
   [[nodiscard]] std::uint32_t capacity() const noexcept { return capacity_; }
@@ -64,6 +68,7 @@ class AdmissionController {
   struct Entry {
     TokenBucketState bucket{};
     std::uint64_t last_used_monotonic_ms = 0;
+    CollectiveId collective{};
   };
 
   mutable std::mutex mutex_;

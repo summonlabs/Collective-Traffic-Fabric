@@ -223,6 +223,21 @@ struct CoordinatorHandler final : public transport::SessionHandler {
     }
   }
 
+  // Everything that would begin after the coordinator was asked to stop.  What
+  // ends work, observes it or keeps a participant alive is still answered.
+  static bool begins_new_work(protocol::MessageKind kind) {
+    switch (kind) {
+      case protocol::MessageKind::kRegisterCollective:
+      case protocol::MessageKind::kBeginAttempt:
+      case protocol::MessageKind::kPlanFlowGroup:
+      case protocol::MessageKind::kIngestEvidence:
+      case protocol::MessageKind::kInstallPolicy:
+        return true;
+      default:
+        return false;
+    }
+  }
+
   template <typename Payload, typename Encode>
   void send_typed(const transport::Connection& connection, const ConnectionState& state,
                   protocol::MessageKind kind, const protocol::Frame& request, const Payload& payload,
@@ -231,6 +246,13 @@ struct CoordinatorHandler final : public transport::SessionHandler {
     const Status status = encode(payload, body);
     if (!status.is_ok()) {
       send_error(connection, request, status.code(), status.message());
+      return;
+    }
+    if (body.size() > limits::kFramePayloadMaxBytes) {
+      // Every request is answered.  An answer no frame can carry is replaced by
+      // one that says so; the peer would otherwise wait for it forever.
+      send_error(connection, request, ErrorCode::kFrameLengthOutOfRange,
+                 "the answer to this request exceeds the frame size bound");
       return;
     }
     protocol::Frame response;
@@ -281,7 +303,11 @@ struct CoordinatorHandler final : public transport::SessionHandler {
       if (existing == sessions_.end()) return;
       state = existing->second;
     }
-
+    if (owner_.shutdown_requested() && begins_new_work(kind)) {
+      send_error(connection, frame, ErrorCode::kStateShuttingDown,
+                 "the coordinator was asked to stop; no new work is accepted");
+      return;
+    }
     switch (kind) {
       case protocol::MessageKind::kHeartbeat: {
         protocol::HeartbeatPayload payload;
@@ -299,17 +325,25 @@ struct CoordinatorHandler final : public transport::SessionHandler {
           return;
         }
         {
+          // The acknowledgement states what the coordinator recorded, not what
+          // the peer sent.
           protocol::HeartbeatAckPayload ack;
-          ack.participant = payload.participant;
-          ack.incarnation = payload.incarnation;
-          ack.state = payload.state;
-          ack.accepted = true;
           const PeerLiveness stored = owner_.service_.authority().peer_snapshot(payload.participant);
+          ack.participant = payload.participant;
+          ack.incarnation = stored.incarnation;
+          ack.state = stored.state;
+          ack.accepted = true;
           ack.expires_at_monotonic_ms = stored.expires_at_monotonic_ms;
-          ack.reasons.add("heartbeat_accepted",
-                          "liveness accepted for this incarnation; the participant now holds authority "
-                          "until the expiry instant reported here",
-                          payload.participant);
+          if (stored.incarnation == payload.incarnation && stored.is_current(context.now_monotonic_ms)) {
+            ack.reasons.add("heartbeat_accepted",
+                            "liveness accepted for this incarnation; the participant now holds authority "
+                            "until the expiry instant reported here",
+                            payload.participant);
+          } else {
+            ack.reasons.add("heartbeat_recorded",
+                            "the observation is recorded; this incarnation holds no authority",
+                            payload.participant);
+          }
           send_typed(connection, state, protocol::MessageKind::kHeartbeatAck, frame, ack,
                      [](const protocol::HeartbeatAckPayload& value, std::vector<std::uint8_t>& out) {
                        return protocol::encode_heartbeat_ack(value, out);
@@ -327,7 +361,7 @@ struct CoordinatorHandler final : public transport::SessionHandler {
         ack.id = payload.definition.id;
         ack.generation = outcome.generation;
         ack.result = static_cast<std::uint8_t>(outcome.result);
-        ack.registration_sequence = outcome.created ? Sequence(1) : Sequence(0);
+        ack.registration_sequence = outcome.registration_sequence;
         ack.reasons = outcome.reasons;
         if (!status.is_ok()) {
           ack.reasons.add(std::string(to_string(status.code())), status.message(), payload.definition.id);
@@ -616,6 +650,7 @@ Status CoordinatorServer::start(std::uint64_t now_monotonic_ms) {
   if (running_.load(std::memory_order_acquire)) {
     return Status(ErrorCode::kStateDuplicateRegistration, "the coordinator is already running");
   }
+  shutdown_requested_.store(false, std::memory_order_release);
   Status status = service_.start(now_ms());
   if (!status.is_ok()) return status;
   if (!config_.snapshot_path.empty()) {
@@ -625,6 +660,13 @@ Status CoordinatorServer::start(std::uint64_t now_monotonic_ms) {
     // A missing snapshot is a first boot, not a failure.  A snapshot that exists
     // but is rejected is reported and the coordinator still starts, because
     // starting with durable definitions is not the same as trusting them.
+    if (disposition == LoadDisposition::kRejectedIo || disposition == LoadDisposition::kRejectedVersion) {
+      // Nothing is wrong with this file: it could not be read now, or a newer
+      // version wrote it.  Starting would replace it with an empty state at the
+      // first change, so the start is refused and the file stays as it is.
+      service_.stop(now_ms());
+      return restored;
+    }
     if (!restored.is_ok() && disposition != LoadDisposition::kMissing) {
       service_.configure_persistence(config_.snapshot_path, now_ms());
     }

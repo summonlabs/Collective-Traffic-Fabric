@@ -14,6 +14,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <unordered_map>
 #include <vector>
 
@@ -80,6 +81,7 @@ class DecisionHistory {
   std::size_t capacity_;
   std::deque<DecisionRecord> records_;
   IdentityMap<std::uint64_t> correlations_;
+  std::deque<std::pair<std::uint64_t, Identity>> correlation_order_;  // (ordinal, key), oldest first
   std::uint64_t first_ordinal_ = 1;
   std::uint64_t next_ordinal_ = 1;
   std::uint64_t evicted_ = 0;

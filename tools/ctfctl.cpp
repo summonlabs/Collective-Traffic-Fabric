@@ -642,7 +642,9 @@ class Client {
   ctf::transport::Connection connection_;
   ctf::protocol::HelloAckPayload hello_{};
   std::uint64_t sequence_ = 0;
-  std::uint64_t correlation_ = 0;
+  // Starts at a random value: every process counts for itself, and two that
+  // started at the same one would name each other's requests.
+  std::uint64_t correlation_ = ctf::mint_identity().low() >> 1;
   bool connected_ = false;
 };
 
@@ -668,7 +670,6 @@ inline constexpr std::uint32_t kSyntheticUtilizationBps = 2000;
 inline constexpr std::uint32_t kSyntheticAvailablePerMille = 750;
 inline constexpr std::uint64_t kSyntheticCongestionWindowMs = 2000;
 inline constexpr std::uint64_t kSyntheticLogicalBytes = 1ull << 30;
-inline constexpr std::uint64_t kSyntheticEdgeBytes = 1ull << 28;
 
 struct SyntheticFabric {
   ctf::TopologyEvidence topology;
@@ -838,7 +839,17 @@ int run_serve(const Options& options) {
   config.transport.bind_host = kHost;
   config.transport.port = port;
   const std::string* snapshot = options.find("--snapshot");
-  if (snapshot != nullptr) config.snapshot_path = *snapshot;
+  if (snapshot != nullptr) {
+    config.snapshot_path = *snapshot;
+    // An acknowledgement never precedes its durability point.
+    config.persist_on_mutation = true;
+    ctf::SnapshotContents contents;
+    std::string diagnostic;
+    const ctf::LoadDisposition found = ctf::SnapshotStore(*snapshot).load(contents, &diagnostic);
+    if (found != ctf::LoadDisposition::kLoaded && found != ctf::LoadDisposition::kMissing) {
+      diagnose("ctfctl: the snapshot was " + std::string(to_string(found)) + ": " + diagnostic);
+    }
+  }
   config.service.coordinator_label = options.value_or("--label", "ctfctl");
 
   ctf::CoordinatorServer server(config);
@@ -942,9 +953,9 @@ int run_begin_attempt(const Options& options) {
        (ack.previous_attempt.is_some() ? ack.previous_attempt.to_string() : std::string("none")));
   emit("state " + std::string(to_string(ack.state)));
   if (!ack.reasons.empty()) emit("reasons " + ack.reasons.to_string());
-  // The catalog moves the collective to kPlanning exactly when the attempt
-  // became current; every other state means the attempt was refused.
-  return ack.state == CollectiveState::kPlanning ? kExitAccepted : kExitRefused;
+  // The state alone does not tell: a refused attempt reports the state the
+  // collective is in, which is kPlanning while an earlier attempt is open.
+  return ack.reasons.contains("attempt_begun") ? kExitAccepted : kExitRefused;
 }
 
 // ---------------------------------------------------------------------------

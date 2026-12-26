@@ -133,11 +133,11 @@ CTF_TEST("adversarial_decoder", "oversized_frame_is_refused_before_allocation") 
   // field itself is well formed.  The decoder must refuse on the bound alone.
   const std::uint32_t huge = 0xFFFFFFF0u;
   for (int index = 0; index < 4; ++index) {
-    bytes[14 + index] = static_cast<std::uint8_t>((huge >> (index * 8)) & 0xFFu);
+    bytes[static_cast<std::size_t>(14 + index)] = static_cast<std::uint8_t>((huge >> (index * 8)) & 0xFFu);
   }
   const std::uint32_t header_crc = ctf::crc32(bytes.data(), 22);
   for (int index = 0; index < 4; ++index) {
-    bytes[22 + index] = static_cast<std::uint8_t>((header_crc >> (index * 8)) & 0xFFu);
+    bytes[static_cast<std::size_t>(22 + index)] = static_cast<std::uint8_t>((header_crc >> (index * 8)) & 0xFFu);
   }
   protocol::Frame decoded;
   std::size_t consumed = 0;

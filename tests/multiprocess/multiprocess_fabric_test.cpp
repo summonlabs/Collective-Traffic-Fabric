@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -86,7 +87,9 @@ std::string log_tail(const std::string& path, std::size_t max_bytes = 1500) {
   if (path.empty()) return std::string("<no log file>");
   std::ifstream file(path, std::ios::binary);
   if (!file) return std::string("<no log file at ") + path + ">";
-  const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+  std::ostringstream content;
+  content << file.rdbuf();
+  const std::string text = content.str();
   if (text.empty()) return std::string("<empty log at ") + path + ">";
   if (text.size() <= max_bytes) return text;
   return std::string("...") + text.substr(text.size() - max_bytes);

@@ -42,11 +42,13 @@ bool apply_authority_chain(const EvaluationSnapshot& snapshot, const DecisionReq
                        request.observed_policy_generation);
     return false;
   }
-  if (snapshot.policy == nullptr || snapshot.policy_generation.is_none()) {
-    record.outcome = Outcome::kRejectedPolicy;
-    record.axis = AuthorityAxis::kPolicyGeneration;
-    record.code = ErrorCode::kValidationPolicyMissing;
-    record.reasons.add("rejected_policy", "no traffic policy is installed", request.instance.id);
+  if (request.observed_topology_generation.is_some() &&
+      request.observed_topology_generation != snapshot.topology_generation) {
+    record.outcome = Outcome::kRejectedStale;
+    record.axis = AuthorityAxis::kTopologyGeneration;
+    record.code = ErrorCode::kValidationTopologyMissing;
+    record.reasons.add("rejected_stale", "request named a topology generation that is no longer current",
+                       request.observed_topology_generation);
     return false;
   }
   if (snapshot.capacity != nullptr && snapshot.capacity_generation.is_some() &&
@@ -69,17 +71,11 @@ bool apply_authority_chain(const EvaluationSnapshot& snapshot, const DecisionReq
                        request.observed_congestion_generation);
     return false;
   }
-
-  // Participant liveness.  A definition lists participants; authority requires
-  // that each of them is currently live.  An advertised but not live
-  // participant withholds authority rather than inheriting it.
-  if (request.observed_topology_generation.is_some() &&
-      request.observed_topology_generation != snapshot.topology_generation) {
-    record.outcome = Outcome::kRejectedStale;
-    record.axis = AuthorityAxis::kTopologyGeneration;
-    record.code = ErrorCode::kValidationTopologyMissing;
-    record.reasons.add("rejected_stale", "request named a topology generation that is no longer current",
-                       request.observed_topology_generation);
+  if (snapshot.policy == nullptr || snapshot.policy_generation.is_none()) {
+    record.outcome = Outcome::kRejectedPolicy;
+    record.axis = AuthorityAxis::kPolicyGeneration;
+    record.code = ErrorCode::kValidationPolicyMissing;
+    record.reasons.add("rejected_policy", "no traffic policy is installed", request.instance.id);
     return false;
   }
   if (snapshot.topology == nullptr || snapshot.topology_generation.is_none()) {
@@ -90,6 +86,9 @@ bool apply_authority_chain(const EvaluationSnapshot& snapshot, const DecisionReq
     return false;
   }
 
+  // Participant liveness.  A definition lists participants; authority requires
+  // that each of them is currently live.  An advertised but not live
+  // participant withholds authority rather than inheriting it.
   std::vector<ParticipantId> not_live;
   not_live.reserve(4);
   const std::size_t participant_count = record.participants.size();
@@ -130,6 +129,15 @@ bool apply_authority_chain(const EvaluationSnapshot& snapshot, const DecisionReq
   return true;
 }
 
+// How old congestion evidence may be for this collective class.  A policy that
+// states no bound gets the coordinator's own.
+std::uint64_t congestion_age_bound_ms(const EvaluationSnapshot& snapshot,
+                                      const CollectiveClassPolicy& collective_policy) {
+  const std::uint64_t stated = collective_policy.freshness_requirement_ms;
+  return std::min<std::uint64_t>(snapshot.congestion->valid_for_ms,
+                                 stated == 0 ? snapshot.freshness.congestion_max_age_ms : stated);
+}
+
 bool topology_is_current(const EvaluationSnapshot& snapshot, const TopologyEvidence& evidence,
                          std::string& detail) {
   if (evidence.generation != snapshot.topology_generation) {
@@ -155,8 +163,7 @@ PacingComputation compute_pacing(const EvaluationSnapshot& snapshot, const Colle
   computation.ceiling_bps = class_policy.maximum_bandwidth_bps;
   static_cast<void>(mode);
 
-  std::uint64_t age_bound_ms = collective_policy.freshness_requirement_ms;
-  if (age_bound_ms == 0) age_bound_ms = snapshot.freshness.congestion_max_age_ms;
+
 
   if (snapshot.capacity != nullptr && snapshot.capacity_generation.is_some() &&
       snapshot.capacity->topology_generation == snapshot.topology_generation) {
@@ -166,7 +173,7 @@ PacingComputation compute_pacing(const EvaluationSnapshot& snapshot, const Colle
     if (age <= snapshot.freshness.capacity_max_age_ms) {
       std::uint64_t available = 0;
       for (const LinkCapacity& entry : snapshot.capacity->links) {
-        available += entry.available_bps;
+        available += std::min(entry.available_bps, kUnlimitedRate - 1 - available);
       }
       computation.available_bps = available;
       computation.capacity_used = !snapshot.capacity->links.empty();
@@ -178,8 +185,7 @@ PacingComputation compute_pacing(const EvaluationSnapshot& snapshot, const Colle
     const std::uint64_t age = snapshot.now_monotonic_ms >= snapshot.congestion->captured_monotonic_ms
                                   ? snapshot.now_monotonic_ms - snapshot.congestion->captured_monotonic_ms
                                   : 0;
-    const std::uint64_t valid_for = std::min<std::uint64_t>(snapshot.congestion->valid_for_ms, age_bound_ms);
-    if (age <= valid_for) {
+    if (age <= congestion_age_bound_ms(snapshot, collective_policy)) {
       std::uint32_t worst = 0;
       for (const LinkCongestion& entry : snapshot.congestion->links) {
         worst = std::max(worst, entry.utilization_bps);
@@ -199,7 +205,8 @@ PacingComputation compute_pacing(const EvaluationSnapshot& snapshot, const Colle
   computation.response_per_mille = table.rate_numerator_per_mille[index];
 
   std::uint64_t limit = computation.ceiling_bps;
-  if (computation.available_bps != 0) {
+  if (computation.capacity_used) {
+    // An observation of zero is an observation: nothing is available.
     limit = std::min(limit, computation.available_bps);
   }
   // The congestion response is applied with a division first so that a legal but
@@ -231,7 +238,7 @@ PacingComputation compute_pacing(const EvaluationSnapshot& snapshot, const Colle
     }
   }
 
-  if (computation.available_bps != 0 && computation.proposed_bps < class_policy.minimum_bandwidth_bps) {
+  if (computation.capacity_used && computation.proposed_bps < class_policy.minimum_bandwidth_bps) {
     computation.code = ErrorCode::kAdmissionRateLimited;
     computation.reason_code = "capacity_below_class_floor";
     computation.reason_detail =
@@ -350,7 +357,9 @@ DecisionRecord evaluate(const EvaluationSnapshot& snapshot, const DecisionReques
     return record;
   }
   if (!is_known_collective_class(definition.collective_class)) {
-    record.outcome = Outcome::kRejectedPolicy;
+    // Not understanding a class is its own answer.  Only a request for a class
+    // of its own is something the policy forbids.
+    record.outcome = request.has_requested_class ? Outcome::kRejectedPolicy : Outcome::kUnknownSemantics;
     record.axis = AuthorityAxis::kSemantics;
     record.code = ErrorCode::kValidationClassUnknownRejected;
     record.reasons.add("unknown_semantics_rejected",
@@ -432,9 +441,7 @@ DecisionRecord evaluate(const EvaluationSnapshot& snapshot, const DecisionReques
     const std::uint64_t age = snapshot.now_monotonic_ms >= snapshot.congestion->captured_monotonic_ms
                                   ? snapshot.now_monotonic_ms - snapshot.congestion->captured_monotonic_ms
                                   : 0;
-    const std::uint64_t bound =
-        std::min<std::uint64_t>(snapshot.congestion->valid_for_ms, collective_policy->freshness_requirement_ms);
-    if (age > bound) {
+    if (age > congestion_age_bound_ms(snapshot, *collective_policy)) {
       record.outcome = Outcome::kRequiresReplan;
       record.axis = AuthorityAxis::kCongestionEvidence;
       record.code = ErrorCode::kValidationRateInvalid;
@@ -464,8 +471,11 @@ DecisionRecord evaluate(const EvaluationSnapshot& snapshot, const DecisionReques
     return record;
   }
 
-  record.capacity_generation = snapshot.capacity_generation;
-  record.congestion_generation = snapshot.congestion_generation;
+  // Only an observation that took part is bound; one that was too old is not.
+  if (pacing.capacity_used) record.capacity_generation = snapshot.capacity_generation;
+  if (pacing.congestion_used || needs_congestion) {
+    record.congestion_generation = snapshot.congestion_generation;
+  }
   record.capacity_evidence_used = pacing.capacity_used;
   record.congestion_evidence_used = pacing.congestion_used;
   record.pacing.mode = mode;
